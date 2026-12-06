@@ -2,6 +2,18 @@
 
 Each release's section here becomes the "What's new" of its GitHub release.
 
+## 0.4.0 (2026-12-06)
+
+- **Word-by-word lyrics from AMLL.** Cadence can now look up word-synced lyrics (with singers and translations where available) in the community AMLL TTML database. On by default, with its own toggle in Settings.
+- **Opus playback.** Cadence now scans and plays `.opus` files alongside FLAC, ALAC, MP3, AAC, WAV, AIFF and Ogg Vorbis.
+- **Switch Sound Check and Tone without restarting the song.** Turning Sound Check, Tone or loudness leveling on and off now glides smoothly while the music keeps playing, with bit-exact bypass when flat.
+- **Hardware volume for Android USB DACs.** When a USB Audio Class 2 DAC exposes hardware volume, Android's volume keys adjust the DAC directly so the audio stays bit-perfect.
+- **Two-way phone sync, smart playlists, and auto-sync.** Favorites, star ratings, skips and playlists now sync back and forth between your phone and computer, smart playlists can be kept on your phone, and auto-sync can run automatically when your phone is charging on Wi-Fi.
+- **Mixes for you today without an AI.** Home now builds daily mixes from your library and listening history even when no AI provider is set up.
+- **Year in Review in Your Stats.** See your top songs, artists, listening time and highlights for the year on one summary card.
+- **Split-album detection and cleaner genres.** Needs Attention spots albums split across folders or tags, genre tags in different scripts are grouped cleanly, and CJK multi-artist credits split cleanly.
+- **Move skipped songs to the Recycle Bin.** In Settings › Skipped songs, you can send skipped songs' files to the Recycle Bin (with confirmation and Undo).
+
 ## 0.3.8 (2026-11-28)
 
 - **Pair your phone with a QR code.** On the computer, Settings › Sync with phone › Pair a phone shows a QR code. Point
