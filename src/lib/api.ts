@@ -293,7 +293,7 @@ export interface LyricLine {
 }
 
 export interface Lyrics {
-  source: "embedded" | "file" | "lrclib" | "pasted" | "ai" | "";
+  source: "embedded" | "file" | "lrclib" | "amll" | "pasted" | "ai" | "";
   synced: LyricLine[];
   plain: string;
   instrumental: boolean;
@@ -765,7 +765,7 @@ export const api = {
   parseEqFile: (args: { text?: string; path?: string }) => invoke<{ preamp: number; filters: Filter[] }>("parse_eq_file", args),
   reanalyze: () => invoke<void>("reanalyze"),
   history: () => invoke<HistoryStats>("get_history"),
-  appSettings: () => invoke<{ closeToTray: boolean; globalHotkeys: boolean; lyricsOnline: boolean; fixTagsOnline: boolean; listenbrainzUser: string; artistNamesOnline?: boolean; listenbrainzLoved?: boolean; newReleasesOnline?: boolean }>("get_app_settings"),
+  appSettings: () => invoke<{ closeToTray: boolean; globalHotkeys: boolean; lyricsOnline: boolean; amllLyricsOnline?: boolean; fixTagsOnline: boolean; listenbrainzUser: string; artistNamesOnline?: boolean; listenbrainzLoved?: boolean; newReleasesOnline?: boolean }>("get_app_settings"),
   connectListenBrainz: (token: string) => invoke<string>("connect_listenbrainz", { token }),
   disconnectListenBrainz: () => invoke<void>("disconnect_listenbrainz"),
   setListenbrainzLoved: (enabled: boolean) => invoke<void>("set_listenbrainz_loved", { enabled }),
@@ -782,6 +782,7 @@ export const api = {
   newReleases: () => invoke<NewReleases>("new_releases"),
   newReleasesCached: () => invoke<NewReleases>("new_releases_cached"),
   setLyricsOnline: (enabled: boolean) => invoke<void>("set_lyrics_online", { enabled }),
+  setAmllLyricsOnline: (enabled: boolean) => invoke<void>("set_amll_lyrics_online", { enabled }),
   findAlbumInfo: (albumId: string, query?: string) =>
     invoke<{ term: string; results: AlbumMatch[] }>("find_album_info", { albumId, query: query ?? null }),
   albumPlan: (albumId: string, albumRef: string) => invoke<AlbumPlan>("album_plan", { albumId, albumRef }),
@@ -874,6 +875,7 @@ export const api = {
   healthStart: (kind: HealthKind) => invoke<boolean>("health_start", { kind }),
   healthStop: () => invoke<void>("health_stop"),
   healthRemove: (ids: string[]) => invoke<Removed>("health_remove", { ids }),
+  deleteSkippedSongs: (ids: string[]) => invoke<Removed>("delete_skipped_songs", { ids }),
   attentionState: () => invoke<AttentionState>("attention_state"),
   attentionIgnore: (keys: string[], ignored: boolean) => invoke<AttentionState>("attention_ignore", { keys, ignored }),
   attentionHide: (kind: string, hidden: boolean) => invoke<AttentionState>("attention_hide", { kind, hidden }),
@@ -929,6 +931,7 @@ export const api = {
   phoneLinkForget: () => invoke<PhoneLink>("phone_link_forget"),
   phoneSyncNow: () => invoke<boolean>("phone_sync_now"),
   phoneSyncStop: () => invoke<void>("phone_sync_stop"),
+  setPhoneAutoSync: (enabled: boolean) => invoke<PhoneLink>("set_phone_auto_sync", { enabled }),
   aiRecommended: () => invoke<Recommendations>("ai_recommended"),
   /** The suggestions the library still doesn't have (asked again when the library changes). */
   aiStillNew: (picks: NewSong[]) => invoke<NewSong[]>("ai_still_new", { picks }),
@@ -993,7 +996,7 @@ export const db = (v: number, digits = 1) => `${v > 0 ? "+" : v < 0 ? "−" : ""
 /** Splits a credit like "A, B & C feat. D" into its names (no judgement on whether that's right). */
 export function splitCredit(credit: string): string[] {
   return credit
-    .split(/\s*(?:,|;|\/|&|\bfeat\.?(?=\s)|\bft\.?(?=\s)|\bfeaturing\b|\s[x×]\s)\s*/i)
+    .split(/\s*(?:,|;|\/|&|、|，|；|／|＆|\bfeat\.?(?=\s)|\bft\.?(?=\s)|\bfeaturing\b|\s[x×]\s)\s*/i)
     .map((s) => s.trim())
     .filter(Boolean);
 }

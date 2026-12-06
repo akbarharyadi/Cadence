@@ -76,6 +76,8 @@ pub struct Settings {
     pub global_hotkeys: bool,
     /// Look up lyrics on LRCLIB when a song has none (sends artist, title and album).
     pub lyrics_online: bool,
+    /// Look up word-by-word lyrics in the community AMLL TTML database (downloads its index once a week and matches locally).
+    pub amll_lyrics_online: bool,
     /// ListenBrainz account name when scrobbling is connected (the token is in Credential Manager).
     pub listenbrainz_user: String,
     /// The AI DJ (the API key is in Credential Manager).
@@ -92,6 +94,9 @@ pub struct Settings {
     pub new_releases_online: bool,
     /// Songs the user chose to skip: left out when an album, playlist, mix or shuffle plays.
     pub skipped: BTreeSet<String>,
+    /// Unix seconds of the last skip/unskip per song id (for two-way phone sync).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub skipped_changed: HashMap<String, u64>,
     /// Also skip instrumental, karaoke and off-vocal versions.
     pub skip_instrumentals: bool,
     /// Once the voice models are downloaded: lyrics follow the singer for every song whose
@@ -107,6 +112,8 @@ pub struct Settings {
     pub sound_profiles: crate::profiles::Profiles,
     /// Sync with phone: the computer answers paired phones on the local network (opens a port).
     pub phone_sync: bool,
+    /// Phone: sync automatically when charging on Wi-Fi (off by default).
+    pub phone_auto_sync: bool,
 }
 
 impl Default for Settings {
@@ -122,6 +129,7 @@ impl Default for Settings {
             close_to_tray: true,
             global_hotkeys: true,
             lyrics_online: true,
+            amll_lyrics_online: true,
             listenbrainz_user: String::new(),
             ai: Default::default(),
             fix_tags_online: true,
@@ -129,6 +137,7 @@ impl Default for Settings {
             listenbrainz_loved: true,
             new_releases_online: true,
             skipped: BTreeSet::new(),
+            skipped_changed: HashMap::new(),
             skip_instrumentals: false,
             voice_auto: true,
             voice_batch: false,
@@ -136,6 +145,7 @@ impl Default for Settings {
             device_profiles: true,
             sound_profiles: Default::default(),
             phone_sync: false,
+            phone_auto_sync: false,
         }
     }
 }

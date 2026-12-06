@@ -10,9 +10,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use serde::Serialize;
 
 use super::Choice;
-use crate::history::PlayEvent;
+use crate::history::{HistoryStats, PlayEvent};
 use crate::identity::Identity;
 use crate::library::Track;
+use crate::marks::Mark;
 use crate::playlists::Playlist;
 
 /// A play counts toward "most played" when it lasted past the song's middle.
@@ -38,6 +39,8 @@ pub struct Input<'a> {
     pub tracks: &'a [Track],
     pub playlists: &'a [Playlist],
     pub events: &'a [PlayEvent],
+    pub history: &'a HistoryStats,
+    pub marks: &'a HashMap<String, Mark>,
     pub skipped: &'a BTreeSet<String>,
     pub ids: &'a Identity,
     pub now: u64,
@@ -50,7 +53,11 @@ pub fn pick(c: &Choice, i: &Input) -> Picked {
     for id in &c.playlists {
         match i.playlists.iter().find(|p| &p.id == id) {
             Some(p) if p.smart.is_none() => chosen.extend(p.track_ids.iter().map(String::as_str)),
-            _ => not_sent_playlists += 1,
+            Some(p) => match p.smart.as_ref().and_then(|s| super::smart::evaluate(s, i.tracks, i.history, i.marks, i.now, &p.id)) {
+                Some(matched) => chosen.extend(matched.into_iter().map(|t| t.id.as_str())),
+                None => not_sent_playlists += 1,
+            },
+            None => not_sent_playlists += 1,
         }
     }
     let skip = |t: &Track| i.skipped.contains(&t.id);
@@ -113,7 +120,9 @@ mod tests {
     fn run(c: &Choice, tracks: &[Track], playlists: &[Playlist], events: &[PlayEvent], skipped: &[&str]) -> Picked {
         let skipped: BTreeSet<String> = skipped.iter().map(|s| s.to_string()).collect();
         let ids = Identity::default();
-        pick(c, &Input { tracks, playlists, events, skipped: &skipped, ids: &ids, now: 1_000_000_000 })
+        let history = HistoryStats::default();
+        let marks = HashMap::new();
+        pick(c, &Input { tracks, playlists, events, history: &history, marks: &marks, skipped: &skipped, ids: &ids, now: 1_000_000_000 })
     }
 
     #[test]
@@ -139,6 +148,20 @@ mod tests {
         let p = run(&c, &tracks, &[hand, smart], &[], &[]);
         assert_eq!(p.songs, ["b"]);
         assert_eq!(p.not_sent_playlists, 2);
+    }
+
+    #[test]
+    fn a_smart_playlist_selects_its_matching_songs() {
+        let tracks = [song("a", "Aimer", "1"), song("b", "LiSA", "2")];
+        let smart = Playlist {
+            id: "sp1".into(),
+            smart: Some(serde_json::json!({ "match": "all", "rules": [{ "field": "artist", "op": "is", "value": "Aimer" }], "limit": 0, "sort": "title" })),
+            ..Default::default()
+        };
+        let c = Choice { playlists: ["sp1".to_string()].into(), ..Default::default() };
+        let p = run(&c, &tracks, &[smart], &[], &[]);
+        assert_eq!(p.songs, ["a"]);
+        assert_eq!(p.not_sent_playlists, 0);
     }
 
     #[test]

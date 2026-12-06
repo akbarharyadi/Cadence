@@ -27,7 +27,7 @@ use ringbuf::traits::Split;
 use super::android_direct::call;
 use super::output::{Backend, Output, Renderer, Shared};
 use super::pcm::{Dither, Format, encode};
-use super::usb_audio::{Clock, Dac, Pacing, Parsed, parse, pick_rate};
+use super::usb_audio::{Clock, Dac, Pacing, Parsed, db_to_uac2_volume, parse, pick_rate};
 
 /// Linux usbfs (include/uapi/linux/usbdevice_fs.h).
 mod usbfs {
@@ -157,9 +157,20 @@ const CUR: u8 = 0x01;
 const RANGE: u8 = 0x02;
 const SAM_FREQ: u16 = 0x0100;
 const SELECTOR: u16 = 0x0100;
+const FU_VOLUME: u16 = 0x0200;
 /// Class request to an interface, device to host / host to device.
 const GET: u8 = 0xA1;
 const SET: u8 = 0x21;
+
+struct HwVolume {
+    unit: u8,
+    control: u8,
+    channels: Vec<u8>,
+    min: i16,
+    max: i16,
+    res: i16,
+    last: Option<i16>,
+}
 
 /// The DAC while Cadence holds it, also between songs: a song at another rate reopens the stream
 /// right away, and handing the DAC back to Android in between would be heard.
@@ -167,6 +178,7 @@ struct Held {
     fd: RawFd,
     name: String,
     dac: Dac,
+    hw_vol: Option<HwVolume>,
 }
 
 static HELD: Mutex<Option<Held>> = Mutex::new(None);
@@ -178,13 +190,49 @@ static LAST_ASKED: Mutex<Option<Instant>> = Mutex::new(None);
 /// The DAC's volume Cadence applies while it drives it (Android's volume doesn't reach the DAC
 /// then), as a factor (f32 bits): it starts where Android's was, and the volume keys move it.
 static GAIN: AtomicU32 = AtomicU32::new(0x3F80_0000);
+/// Hardware Feature Unit volume is active on the DAC, so samples stay bit-exact.
+static HW_VOL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_SYNC: Mutex<Option<Instant>> = Mutex::new(None);
 
-fn fetch_gain() {
-    if let Ok(g) = call("UsbDac", "gain", 0)
-        && let Ok(g) = g.parse::<f32>()
-    {
-        GAIN.store(g.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+fn fetch_gain_value() -> Option<f32> {
+    let g = call("UsbDac", "gain", 0).ok()?.parse::<f32>().ok()?;
+    let clamped = g.clamp(0.0, 1.0);
+    GAIN.store(clamped.to_bits(), Ordering::Relaxed);
+    Some(clamped)
+}
+
+fn apply_hw_volume(fd: RawFd, hv: &mut HwVolume, gain: f32) -> bool {
+    let db = if gain > 0.0 { 20.0 * gain.log10() } else { -120.0 };
+    let raw = db_to_uac2_volume(db, hv.min, hv.max, hv.res);
+    if hv.last == Some(raw) {
+        return true;
+    }
+    let index = ((hv.unit as u16) << 8) | hv.control as u16;
+    let mut bytes = raw.to_le_bytes();
+    for &ch in &hv.channels {
+        if let Err(e) = usbfs::control(fd, SET, CUR, FU_VOLUME | ch as u16, index, &mut bytes) {
+            log::warn!("USB exclusive: hardware volume failed: {e}");
+            return false;
+        }
+    }
+    hv.last = Some(raw);
+    true
+}
+
+fn sync_held_hw_volume(held: &mut Option<Held>, gain: f32) {
+    let Some(h) = held.as_mut() else {
+        HW_VOL_ACTIVE.store(false, Ordering::Relaxed);
+        return;
+    };
+    if let Some(hv) = h.hw_vol.as_mut() {
+        if apply_hw_volume(h.fd, hv, gain) {
+            HW_VOL_ACTIVE.store(true, Ordering::Relaxed);
+        } else {
+            h.hw_vol = None;
+            HW_VOL_ACTIVE.store(false, Ordering::Relaxed);
+        }
+    } else {
+        HW_VOL_ACTIVE.store(false, Ordering::Relaxed);
     }
 }
 
@@ -197,11 +245,16 @@ pub fn sync_volume() {
     }
     *last = Some(Instant::now());
     drop(last);
-    fetch_gain();
+    if let Some(gain) = fetch_gain_value() {
+        sync_held_hw_volume(&mut HELD.lock().unwrap(), gain);
+    }
 }
 
-/// The DAC's volume in dB while it's below full (None at full: nothing changes the samples).
+/// The DAC's volume in dB while software gain is applied below full (None when full or hardware-controlled).
 pub fn volume_db() -> Option<f32> {
+    if HW_VOL_ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
     let g = f32::from_bits(GAIN.load(Ordering::Relaxed));
     (g < 1.0).then(|| if g > 0.0 { 20.0 * g.log10() } else { -120.0 })
 }
@@ -250,8 +303,9 @@ pub fn open(shared: Arc<Shared>, rate: u32) -> Result<Output> {
         let fd: RawFd = fd.parse().map_err(|_| anyhow!("unexpected answer {answer:?}"))?;
         match take_over(fd) {
             Ok(dac) => {
-                log::info!("USB exclusive: took over {name}: {dac:?}");
-                *held = Some(Held { fd, name: name.to_string(), dac });
+                let hw_vol = probe_hw_volume(fd, &dac);
+                log::info!("USB exclusive: took over {name}: {dac:?} (hw_vol={})", hw_vol.is_some());
+                *held = Some(Held { fd, name: name.to_string(), dac, hw_vol });
             }
             Err(e) => {
                 let _ = call("UsbDac", "close", 2000);
@@ -260,7 +314,8 @@ pub fn open(shared: Arc<Shared>, rate: u32) -> Result<Output> {
         }
     }
     OPENS.fetch_add(1, Ordering::Relaxed);
-    fetch_gain();
+    let gain = fetch_gain_value().unwrap_or_else(|| f32::from_bits(GAIN.load(Ordering::Relaxed)));
+    sync_held_hw_volume(&mut held, gain);
     let h = held.as_ref().unwrap();
     let (fd, dac, name) = (h.fd, h.dac.clone(), h.name.clone());
     drop(held);
@@ -308,6 +363,43 @@ fn take_over(fd: RawFd) -> Result<Dac> {
     }
     parsed.dac.clock = resolve_clock(fd, &parsed);
     Ok(parsed.dac)
+}
+
+/// Queries the DAC's hardware Feature Unit volume range (1/256 dB units).
+fn probe_hw_volume(fd: RawFd, dac: &Dac) -> Option<HwVolume> {
+    let vu = dac.volume.as_ref()?;
+    let ch = *vu.channels.first()?;
+    let index = ((vu.id as u16) << 8) | dac.control as u16;
+    let value = FU_VOLUME | ch as u16;
+    let mut head = [0u8; 2];
+    usbfs::control(fd, GET, RANGE, value, index, &mut head).ok()?;
+    let count = (u16::from_le_bytes(head) as usize).clamp(1, 64);
+    let mut all = vec![0u8; 2 + 6 * count];
+    let n = usbfs::control(fd, GET, RANGE, value, index, &mut all).ok()?;
+    let i16_at = |i: usize| i16::from_le_bytes([all[i], all[i + 1]]);
+    let (mut min, mut max, mut res) = (i16::MAX, i16::MIN, 1i16);
+    let mut any = false;
+    for k in 0..count {
+        if 2 + 6 * k + 6 > n {
+            break;
+        }
+        let (lo, hi, step) = (i16_at(2 + 6 * k), i16_at(4 + 6 * k), i16_at(6 + 6 * k));
+        if lo < hi && step >= 0 {
+            min = min.min(lo);
+            max = max.max(hi);
+            res = step.max(1);
+            any = true;
+        }
+    }
+    (any && min < max).then(|| HwVolume {
+        unit: vu.id,
+        control: dac.control,
+        channels: vu.channels.clone(),
+        min,
+        max,
+        res,
+        last: None,
+    })
 }
 
 /// Releases the interfaces and lets Android's audio driver take the DAC again.
@@ -429,6 +521,7 @@ impl Drop for UsbStream {
 /// Lets go of the DAC now: Android's audio driver takes it again (`wait`: until Android's audio
 /// system lists it again, at most a couple of seconds, so playing through Android finds it).
 pub fn give_back(wait: bool) {
+    HW_VOL_ACTIVE.store(false, Ordering::Relaxed);
     let mut held = HELD.lock().unwrap();
     let Some(h) = held.take() else {
         return;
@@ -547,7 +640,7 @@ impl Pump {
             let samples = frames * 2;
             let bytes = frames * self.frame_bytes;
             self.renderer.render(&mut self.floats[..samples]);
-            if gain < 1.0 {
+            if gain < 1.0 && !HW_VOL_ACTIVE.load(Ordering::Relaxed) {
                 self.floats[..samples].iter_mut().for_each(|s| *s *= gain);
             }
             let t = &mut self.data[i];

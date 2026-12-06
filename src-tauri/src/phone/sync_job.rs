@@ -42,7 +42,7 @@ static STATUS: Mutex<SyncStatus> = Mutex::new(SyncStatus::new());
 pub struct SyncStatus {
     pub running: bool,
     pub paused: bool,
-    /// "connecting", "copying", "removing", or "" when it isn't running.
+    /// "connecting", "copying", "removing", "syncing", or "" when it isn't running.
     pub phase: &'static str,
     pub done: usize,
     pub total: usize,
@@ -166,6 +166,27 @@ fn run(ctx: &Ctx, root: &Path) -> Result<(String, bool), String> {
     let mut words = summary(copied.done, removed, list.pending, copied.failed);
     if let Some(e) = copied.last_error.filter(|_| copied.failed > 0) {
         words = format!("{words} {e}");
+    }
+    if !STOP.load(Ordering::SeqCst) {
+        STATUS.lock().phase = "syncing";
+        report(ctx);
+        let (id_to_key, key_to_id) = super::sync_data::phone_key_maps(ctx, root, &ledger);
+        let outgoing = super::sync_data::build_payload(ctx, ledger.last_data_sync, &id_to_key);
+        match client::exchange_data(&link, &outgoing) {
+            Ok(Some(incoming)) => {
+                let applied = super::sync_data::apply_payload(ctx, incoming, &key_to_id);
+                ledger.last_data_sync = super::now();
+                let note = super::sync_data::summary_note(&applied);
+                if !note.is_empty() {
+                    words = format!("{words} {note}");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("phone data sync: {e}");
+                words = format!("{words} Plays and playlists couldn't sync ({e}).");
+            }
+        }
     }
     ledger.last_sync = super::now();
     ledger.last_result = words.clone();

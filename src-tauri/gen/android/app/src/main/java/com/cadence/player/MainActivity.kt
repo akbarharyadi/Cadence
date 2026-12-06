@@ -259,6 +259,17 @@ class MainActivity : TauriActivity() {
       runCatching { SyncService.report(this@MainActivity, running, text, done, total) }
     }
 
+    /** Whether the phone is plugged in (charging) and connected to Wi-Fi, for auto-sync. */
+    @JavascriptInterface
+    fun isChargingOnWifi(): Boolean = runCatching {
+      val battery = registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+      val plugged = battery?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+      if (plugged == 0) return@runCatching false
+      val cm = getSystemService(android.net.ConnectivityManager::class.java)
+      val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return@runCatching false
+      caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+    }.getOrDefault(false)
+
     @JavascriptInterface
     fun getPlayOnBluetooth(): Boolean = PlaybackService.playOnBluetooth(this@MainActivity)
 

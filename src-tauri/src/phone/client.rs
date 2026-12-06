@@ -150,6 +150,30 @@ pub fn fetch_list(link: &Link) -> Result<Manifest, String> {
     serde_json::from_slice(&bytes).map_err(|_| "The computer's music list wasn't understood. Update Cadence on both.".into())
 }
 
+/// Two-way listening data exchange with the paired computer. `Ok(None)` when the computer runs
+/// an older version without `/sync-data`.
+pub fn exchange_data(link: &Link, payload: &super::sync_data::SyncPayload) -> Result<Option<super::sync_data::SyncPayload>, String> {
+    let client = http(Duration::from_secs(60))?;
+    let r = client
+        .post(format!("http://{}/sync-data", link.address))
+        .bearer_auth(&link.token)
+        .json(payload)
+        .send()
+        .map_err(|e| unreachable(e, &link.address))?;
+    let status = r.status().as_u16();
+    if status == 404 {
+        return Ok(None);
+    }
+    if status == 401 {
+        return Err("This phone isn't paired with the computer anymore. Pair it again.".into());
+    }
+    if !r.status().is_success() {
+        return Err(refusal(r));
+    }
+    let bytes = crate::net::read_limited(r, 16 << 20).map_err(|e| format!("Sync data didn't arrive whole ({e})."))?;
+    serde_json::from_slice(&bytes).map(Some).map_err(|_| "The computer's sync data wasn't understood. Update Cadence on both.".into())
+}
+
 /// The file a song is downloaded to until it's whole and checked: in the app's own folder, never in
 /// the shared Music folder (Android refuses any file there that isn't named like audio, so a
 /// `.part` file can't be made in it).

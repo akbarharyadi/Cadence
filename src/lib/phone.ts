@@ -84,13 +84,14 @@ export interface PhoneLink {
   /** Unix seconds (0: never). */
   lastSync: number;
   lastResult: string;
+  autoSync?: boolean;
 }
 
 /** A sync on the phone ("phone-sync-progress" events). */
 export interface PhoneSyncJob {
   running: boolean;
   paused: boolean;
-  phase: "" | "connecting" | "copying" | "removing";
+  phase: "" | "connecting" | "copying" | "removing" | "syncing";
   done: number;
   total: number;
   bytesDone: number;

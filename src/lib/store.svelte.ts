@@ -1,163 +1,58 @@
 import { listen } from "@tauri-apps/api/event";
 import { listenHere } from "./windowEvents";
 import { open } from "@tauri-apps/plugin-dialog";
-import { flushSync, tick } from "svelte";
 import { eqSync } from "./eq";
 import { pageShowing, setWindowVisible } from "./showing.svelte.js";
 import { closeTopModal } from "./components/Modal.svelte";
 import { leaveSelection } from "./selection";
 import { overlays } from "./palette.svelte.js";
+import { api, artChanged, artistIndex, type Album, type AiMix, type AiSettings, type AttentionState, type DspSettings, type DupGroup, type HealthProgress, type HealthReport, type HistoryStats, type JobProgress, type Mark, type Mix, type Playlist, type SonicStatus, type Snapshot, type Status, type Track, type VoiceStatus, type ArtistGroup, type ArtistIdentity, type ArtistNamesStatus, type SearchKeys, type WaveformJob } from "./api";
+import { deviceName } from "./devices";
+import { throttled } from "./throttle";
+import { phoneSync } from "./phoneSync.svelte.js";
+import {
+  android,
+  animateTransition as animate,
+  buildSignalPath,
+  coalesced,
+  computeAttention,
+  computeIssues,
+  contentScroll,
+  DEFAULT_ACCENT,
+  DEFAULT_TINT,
+  isInstrumental,
+  mergeSpellings,
+  sameView,
+  savedPlayerPosition,
+  savedTheme,
+  shuffled,
+  systemMixer,
+  trackLabel as label,
+  type AndroidBridge,
+  type ArtistEntry as Artist,
+  type PlayerPosition,
+  type SignalPath,
+  type SplitAlbum,
+  type Theme,
+} from "./storeHelpers";
+import { bindAllEvents, loadStartupExtras } from "./storeEvents";
+import { runDropOwnedSuggestions, runLoadAiMixes, runLoadAiNew, runLoadDaily, runLoadDiscover, runRecommend } from "./storeAi";
+import { runReloadAfterRestore } from "./storeRestore";
 
-/**
- * One request at a time: calls while one runs ask for exactly one more run after it (never
- * several), and all of them get the promise of the run that covers them. The last run's error,
- * if it failed, is passed on.
- */
-export function coalesced(run: () => Promise<void>): () => Promise<void> {
-  let current: Promise<void> | null = null;
-  let again = false;
-  return () => {
-    if (current) {
-      again = true;
-      return current;
-    }
-    current = (async () => {
-      try {
-        let failed = false;
-        let error: unknown;
-        do {
-          again = false;
-          try {
-            await run();
-            failed = false;
-          } catch (e) {
-            failed = true;
-            error = e;
-          }
-        } while (again);
-        if (failed) throw error;
-      } finally {
-        current = null;
-      }
-    })();
-    return current;
-  };
-}
+export { coalesced, isInstrumental, mergeSpellings, shuffled, systemMixer, android };
+export type { AndroidBridge, Artist, PlayerPosition, SignalPath, SplitAlbum, Theme };
 
 /** Top-level places (tabs and sidebar): switching between them crossfades instead of sliding. */
 const TOP_LEVEL = new Set(["home", "discover", "stats", "albums", "artists", "songs", "favorites", "health", "recent", "search", "sound", "settings", "library"]);
 /** Pages with their own place in the sidebar (see `section`). */
 const SECTIONS = new Set([...TOP_LEVEL, "attention"]);
-
-let transitions = 0;
-
-/** What the Android app offers the page (see MainActivity.Bridge). */
-export interface AndroidBridge {
-  update(json: string): void;
-  installApk(path: string): string;
-  hasMusicPermission(): boolean;
-  requestMusicPermission(): void;
-  getPlayOnBluetooth(): boolean;
-  setPlayOnBluetooth(on: boolean): void;
-  /** The colour behind the status and navigation bars (newer app versions). */
-  setBackground?(color: string): void;
-  /** SD cards and USB drives: JSON [{path, name}]. */
-  storageVolumes?(): string;
-  /** The song a file manager asked Cadence to play ("" if none), handed over once. */
-  takeOpenedFile?(): string;
-  /** The pairing link (cadence://pair…) the camera opened, handed over once ("" if none; newer app versions). */
-  takePairLink?(): string;
-  /** Sync with computer: keeps the copying going with the screen off while `running` (newer app versions). */
-  syncProgress?(running: boolean, text: string, done: number, total: number): void;
-}
-
-/** "album": colours from the song playing; "dark" / "black": the same for every song. */
-export type Theme = "album" | "dark" | "black";
-const DEFAULT_ACCENT = "#8b7cff";
-const DEFAULT_TINT = "#1b1c33";
-/** Desktop: the player as the window's top bar, or a bar along the bottom. */
-export type PlayerPosition = "top" | "bottom";
-function savedPlayerPosition(): PlayerPosition {
-  return typeof localStorage !== "undefined" && localStorage.getItem("cadence-player-position") === "bottom" ? "bottom" : "top";
-}
-function savedTheme(): Theme {
-  const t = typeof localStorage === "undefined" ? null : localStorage.getItem("cadence-theme");
-  return t === "dark" || t === "black" ? t : "album";
-}
-
-/** The Android bridge, on phones (undefined on the desktop). */
-/** What the system's own audio mixer is called here (shared output goes through it). */
-export const systemMixer = (() => {
-  const ua = typeof navigator === "undefined" ? "" : navigator.userAgent;
-  if (ua.includes("Windows")) return "Windows mixer";
-  if (ua.includes("Android")) return "Android mixer";
-  if (ua.includes("Mac OS")) return "macOS mixer";
-  return "system mixer";
-})();
-
-export function android(): AndroidBridge | undefined {
-  return typeof window === "undefined" ? undefined : (window as unknown as { CadenceAndroid?: AndroidBridge }).CadenceAndroid;
-}
-
 /** How many pages Back (and Forward) remember. */
 const MAX_HISTORY = 100;
 
-/** A page left behind: where it was scrolled to, and the sidebar section it belonged to. */
 interface HistoryEntry {
   view: View;
   scroll: number;
   section: string;
-}
-
-function sameView(a: View, b: View): boolean {
-  try {
-    return JSON.stringify(a) === JSON.stringify(b);
-  } catch {
-    return false;
-  }
-}
-
-/** The page area's scroll offset. */
-function contentScroll(): number {
-  return (typeof document !== "undefined" && document.querySelector<HTMLElement>(".content")?.scrollTop) || 0;
-}
-
-/** Runs a view change inside a view transition (see app.css), when the system allows motion.
- *  `after` runs once the new page is in the document. */
-function animate(kind: "forward" | "back" | "tab", change: () => void, after?: () => void) {
-  const doc = document as Document & { startViewTransition?: (cb: () => void) => unknown };
-  // Phones skip view transitions: snapshotting both pages stalls a frame for ~50 ms there. The
-  // new page animates in by itself instead (.page-in in app.css), which costs nothing.
-  if (!doc.startViewTransition || matchMedia("(prefers-reduced-motion: reduce)").matches || document.documentElement.classList.contains("phone")) {
-    change();
-    if (after) tick().then(after);
-    return;
-  }
-  const root = document.documentElement;
-  root.dataset.nav = kind;
-  const run = ++transitions;
-  const t = doc.startViewTransition(() => {
-    flushSync(change);
-    after?.();
-  }) as { finished?: Promise<void> } | undefined;
-  // The page's transition names (app.css) are only needed while it animates.
-  t?.finished?.finally(() => {
-    if (run === transitions) delete root.dataset.nav;
-  });
-}
-import { announceInterrupted } from "./backupNotice";
-import { api, artChanged, artistIndex, db, khz, type Album, type AiMix, type AiSettings, type AttentionState, type DspSettings, type DupGroup, type HealthProgress, type HealthReport, type HistoryStats, type JobProgress, type Mark, type Mix, type Playlist, type SonicStatus, type Snapshot, type Status, type Track, type VoiceBatch, type VoiceJob, type VoiceStatus, type ArtistGroup, type ArtistIdentity, type ArtistNamesStatus, type SearchKeys, type WaveformJob } from "./api";
-import { deviceName } from "./devices";
-import { throttled } from "./throttle";
-import { phoneSync } from "./phoneSync.svelte.js";
-
-/** One album (same name, same folder) shown as several: its songs have different album artists. */
-export interface SplitAlbum {
-  key: string;
-  album: string;
-  folder: string;
-  /** Each album artist the songs are under, most songs first. */
-  variants: { albumArtist: string; tracks: Track[] }[];
 }
 
 export type View =
@@ -187,14 +82,6 @@ export interface MenuItem {
   action: () => void;
   /** A row of five stars instead of a label (the song's rating). */
   rating?: { value: number; set: (stars: number) => void };
-}
-
-export interface Artist {
-  name: string;
-  albums: Album[];
-  trackCount: number;
-  /** The artist's other spellings in the library (米津玄師 for Kenshi Yonezu): one artist, one page. */
-  also?: string[];
 }
 
 class AppState {
@@ -353,61 +240,7 @@ class AppState {
 
   trackById = $derived(new Map(this.tracks.map((t) => [t.id, t])));
 
-  /** Needs Attention's lists, from the library as it is: albums split in two (one album, in one
-   *  folder, under different album artists), songs without tags, and real albums without a cover,
-   *  without a year or genre, or with songs missing (gaps in the track numbers). */
-  attention = $derived.by(() => {
-    const fold = (s: string) => s.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().trim();
-    const folder = (path: string) => path.replace(/[\\/][^\\/]*$/, "");
-    const groups = new Map<string, Track[]>();
-    const untagged: Track[] = [];
-    for (const t of this.tracks) {
-      // Songs without tags are grouped under their folder's name: they're listed on their own.
-      if (this.needsInfo(t)) {
-        untagged.push(t);
-        continue;
-      }
-      if (!t.album.trim()) continue;
-      const key = `${folder(t.path)}|${fold(t.album)}`;
-      const g = groups.get(key);
-      if (g) g.push(t);
-      else groups.set(key, [t]);
-    }
-    const splits: SplitAlbum[] = [];
-    for (const [key, tracks] of groups) {
-      if (new Set(tracks.map((t) => t.albumId)).size < 2) continue;
-      const by = new Map<string, Track[]>();
-      for (const t of tracks) by.set(t.albumArtist, [...(by.get(t.albumArtist) ?? []), t]);
-      const variants = [...by].map(([albumArtist, tracks]) => ({ albumArtist, tracks })).sort((a, b) => b.tracks.length - a.tracks.length);
-      splits.push({ key, album: tracks[0].album, folder: folder(tracks[0].path), variants });
-    }
-    splits.sort((a, b) => a.album.localeCompare(b.album));
-    // Real albums: not the "Unknown Artist" bucket of songs without tags.
-    const real = this.albums.filter((a) => a.artist !== "Unknown Artist");
-    const coverless = real.filter((a) => !a.art);
-    const noYear = real.filter((a) => !a.year);
-    const noGenre = real.filter((a) => !a.genre.trim());
-    // Gaps in the track numbers of a disc: songs missing (3 or more there, at most half missing).
-    const incomplete: { album: Album; missing: number[] }[] = [];
-    for (const a of real) {
-      const discs = new Map<number, Set<number>>();
-      for (const id of a.trackIds) {
-        const t = this.trackById.get(id);
-        if (!t?.trackNo || t.cue) continue;
-        const d = t.discNo ?? 1;
-        (discs.get(d) ?? discs.set(d, new Set()).get(d)!).add(t.trackNo);
-      }
-      const missing: number[] = [];
-      for (const nos of discs.values()) {
-        const top = Math.max(...nos);
-        if (nos.size < 3 || top > 99) continue;
-        const gaps = Array.from({ length: top }, (_, i) => i + 1).filter((n) => !nos.has(n));
-        if (gaps.length && gaps.length <= top / 2) missing.push(...gaps);
-      }
-      if (missing.length) incomplete.push({ album: a, missing });
-    }
-    return { splits, untagged, coverless, noYear, noGenre, incomplete };
-  });
+  attention = $derived.by(() => computeAttention(this.tracks, this.albums, this.trackById, (t) => this.needsInfo(t)));
 
   /** Songs in the library more than once (Library Health's duplicates, and untagged downloads of
    *  songs the library has tagged). */
@@ -430,26 +263,7 @@ class AppState {
     this.artistPairsCount = (await api.artistPairs()).pairs.length;
   }
 
-  /** Every kind of problem on Needs Attention, worst first, each item with the key it's ignored
-   *  under. `counted`: in the sidebar's number (things that are wrong, not just missing). */
-  issues = $derived.by(() => {
-    const ig = this.ignoredSet;
-    const hidden = new Set(this.attentionPrefs.hidden);
-    const keep = <T,>(kind: string, items: T[], key: (x: T) => string) => (hidden.has(kind) ? [] : items.filter((x) => !ig.has(`${kind}|${key(x)}`)));
-    const a = this.attention;
-    const damaged = keep("damaged", (this.health?.integrity ?? []).filter((r) => this.trackById.has(r.id)), (r) => r.id);
-    const copies = keep("copies", this.duplicates, (g) => g.songs.find((s) => !s.keep)?.id ?? g.songs[0].id);
-    // A song without tags that's a copy of one the library has is listed under copies, not here.
-    const copyIds = new Set(this.duplicates.filter((g) => g.kind === "untagged").flatMap((g) => g.songs.filter((s) => !s.keep).map((s) => s.id)));
-    const untagged = keep("untagged", a.untagged.filter((t) => !copyIds.has(t.id)), (t) => t.id);
-    const splits = keep("splits", a.splits, (s) => s.key);
-    const quality = keep("quality", (this.health?.quality ?? []).filter((r) => this.trackById.has(r.id)), (r) => r.id);
-    const covers = keep("covers", a.coverless, (x) => x.id);
-    const incomplete = keep("incomplete", a.incomplete, (x) => x.album.id);
-    const year = keep("year", a.noYear, (x) => x.id);
-    const genre = keep("genre", a.noGenre, (x) => x.id);
-    return { damaged, copies, splits, untagged, quality, covers, incomplete, year, genre, hidden };
-  });
+  issues = $derived.by(() => computeIssues(this.attentionPrefs, this.ignoredSet, this.attention, this.health, this.duplicates, this.trackById));
   /** What the sidebar counts on Needs Attention: things that are wrong (damaged files, extra
    *  copies, split albums, artists under two names, songs without info). Missing covers, years
    *  and the like aren't counted: many libraries have some on purpose. */
@@ -539,7 +353,7 @@ class AppState {
   loadIdentity(): Promise<void> {
     return this.identityRun();
   }
-  private identityRun = coalesced(async () => {
+  identityRun = coalesced(async () => {
     try {
       const id = await api.artistIdentity();
       if (!id || !Array.isArray(id.groups)) return;
@@ -551,7 +365,7 @@ class AppState {
     }
   });
   /** The app says the artists changed (the event carries the new version): asked only when it's new. */
-  private identityChanged(version: unknown) {
+  identityChanged(version: unknown) {
     if (typeof version === "number" && this.identity && this.identity.version === version) return;
     void this.identityRun();
   }
@@ -578,7 +392,7 @@ class AppState {
     this.keysWanted = true;
     if (this.keysStale) void this.keysRun();
   }
-  private searchKeysOutdated(now = false) {
+  searchKeysOutdated(now = false) {
     this.keysStale = true;
     if (now && this.keysWanted && (this.view.name === "search" || overlays.paletteOpen)) void this.keysRun();
   }
@@ -617,7 +431,7 @@ class AppState {
   /** The history again after plays ended, at most every 3 s: each answer (every played song's
    *  count) rebuilds "On repeat" and the recent albums, and with short songs a play ends every
    *  second. */
-  private historyLater = throttled(() => api.history().then((h) => (this.listening = h)).catch(() => {}), 3000);
+  historyLater = throttled(() => api.history().then((h) => (this.listening = h)).catch(() => {}), 3000);
   /** Listening history stats (plays, skips, recent albums). */
   listening = $state.raw<HistoryStats | null>(null);
   /** Albums played this session, before the history has recorded them. */
@@ -925,148 +739,9 @@ class AppState {
   }
 
   async init() {
-    // What's kept on the phone, for the menus (its own module; it loads in the background).
     phoneSync.start();
-    // All at once: each is a round trip to the app, and one after another they hold up the first screen.
-    await Promise.all([
-      // The queue (thousands of ids) only comes when it changed; until this window has one (from
-      // `api.status()` below, or an update that brings it) updates without it are left alone.
-      listenHere<Omit<Status, "queue"> & { queue?: string[] }>("player-status", (e) => {
-        const queue = e.payload.queue ?? this.status?.queue;
-        if (queue) this.applyStatus({ ...e.payload, queue });
-      }),
-      // Hidden in the tray or minimized, or shown again (after a fresh "player-status").
-      listenHere<boolean>("window-visible", (e) => setWindowVisible(e.payload)),
-      listen("library-changed", async () => {
-        // The artists aren't asked for here: the app rebuilds them after a library change and says
-        // so ("artist-identity-changed") only when they changed. The search keys are only marked
-        // out of date (asked again when Search or the palette is on screen).
-        this.searchKeysOutdated();
-        if (!this.identity) void this.identityRun();
-        await Promise.all([this.loadLibrary(), this.loadMarks()]);
-        this.scan = null;
-        this.startedAdding(false);
-        await this.dropOwnedSuggestions();
-        await Promise.all([this.loadDuplicates(), this.loadHealth(), this.loadArtistPairsCount()]);
-      }),
-      listen("attention-changed", () => this.loadAttentionPrefs()),
-      listen<JobProgress>("cover-job-progress", (e) => {
-        this.coverJob = e.payload.running ? e.payload : null;
-        this.coversFoundCount = e.payload.found ?? 0;
-        if (e.payload.running) return;
-        this.fixJobsDone++;
-        if (e.payload.total > 0) {
-          const n = e.payload.found ?? 0;
-          if (n) this.showToast(`Found covers for ${n} ${n === 1 ? "album" : "albums"}: check before saving`, { label: "Check", run: () => this.go({ name: "attention" }) }, 8000);
-          else this.showToast("No covers found for those albums");
-        }
-      }),
-      listen<{ done: number; total: number }>("library-progress", (e) => {
-        this.scan = e.payload;
-        if (this.adding) this.startedAdding(false);
-      }),
-      // A rescan that found nothing new: nothing to reload.
-      listen("library-scanned", () => {
-        this.scan = null;
-        this.startedAdding(false);
-      }),
-      // A play ended: every second with very short songs or skipping, so gathered (see historyLater).
-      listen("history-changed", () => this.historyLater()),
-      listen("marks-changed", () => this.loadMarks()),
-      listen<HealthProgress>("health-progress", (e) => (this.healthJob = e.payload.running ? e.payload : null)),
-      listen<{ running: boolean }>("backup-progress", (e) => (this.backupRunning = !!e.payload?.running)),
-      listen("health-done", () => this.loadHealth()),
-      listen<JobProgress>("fix-all-progress", (e) => {
-        this.fixAllJob = e.payload.running ? e.payload : null;
-        this.fixAllFoundCount = e.payload.found ?? 0;
-        if (e.payload.running) return;
-        this.fixJobsDone++;
-        // A finished run (saving or letting go of what it found also ends with an empty report).
-        if (e.payload.total > 0) {
-          const n = e.payload.found ?? 0;
-          if (n) this.showToast(`Found the info of ${n} ${n === 1 ? "song" : "songs"}: check before saving`, { label: "Check", run: () => this.go({ name: "attention" }) }, 8000);
-          else this.showToast("None of the songs without info were found in the catalogues");
-        }
-      }),
-      listen("changes-changed", () => this.changesVersion++),
-      // Files were replaced and the playlists follow them.
-      listen("playlists-changed", () =>
-        api.playlists().then((p) => (this.playlists = p)).catch(() => {}),
-      ),
-      // The token stopped working: Settings shows ListenBrainz as needing to be connected again.
-      listen("listenbrainz-signed-out", () => {
-        this.listenbrainzSignedOut++;
-        this.showToast("ListenBrainz signed you out. Connect it again in Settings to keep sending your listens.", null, 8000);
-      }),
-      listen<JobProgress>("artist-check-progress", (e) => {
-        this.artistJob = e.payload.running ? e.payload : null;
-        if (e.payload.running) return;
-        this.fixJobsDone++;
-        this.loadArtistPairsCount();
-      }),
-      listen<number | null>("sleep-timer", (e) => (this.sleepEndsAt = e.payload)),
-      // The artists changed (MusicBrainz learned names, or a "same" / "not the same" decision).
-      listen<number>("artist-identity-changed", (e) => {
-        this.identityChanged(e.payload);
-        // The keys are worked out from the artists too.
-        this.searchKeysOutdated();
-      }),
-      listen("search-keys-changed", () => this.searchKeysOutdated(true)),
-      listen<ArtistNamesStatus>("artist-names-progress", (e) => (this.namesJob = e.payload?.running ? e.payload : null)),
-      listen<import("./api").LbImportStatus>("listenbrainz-import-progress", (e) => (this.lbImportJob = e.payload?.phase === "scanning" ? e.payload : null)),
-      listen<{ done: number; total: number; running: boolean }>("lyric-index-progress", (e) => (this.lyricIndexJob = e.payload?.running && e.payload.total > 0 ? e.payload : null)),
-      listen("lyric-index-ready", () => (this.lyricIndexAt = Date.now())),
-      listen<WaveformJob>("waveform-progress", (e) => (this.waveJob = e.payload?.running ? e.payload : null)),
-      listen<{ done: number; total: number }>("analysis-progress", (e) => {
-        this.analysis = e.payload.done >= e.payload.total ? null : e.payload;
-      }),
-      listen<VoiceJob>("voice-progress", (e) => {
-        if (this.voice) this.voice = { ...this.voice, job: e.payload };
-      }),
-      listen<{ trackId: string; error: string }>("voice-done", (e) => {
-        if (this.voice) this.voice = { ...this.voice, job: null };
-        this.voiceDone = { ...e.payload, at: Date.now() };
-      }),
-      listen<VoiceBatch | null>("voice-batch", (e) => {
-        if (this.voice) this.voice = { ...this.voice, batch: e.payload };
-      }),
-      listen<[number, number]>("voice-install", async (e) => {
-        const [done, total] = e.payload;
-        if (total && this.voice) this.voice = { ...this.voice, installing: [done, total] };
-        else this.voice = await api.voiceStatus();
-      }),
-      listen<{ done: number; total: number }>("sonic-progress", (e) => {
-        const { done, total } = e.payload;
-        if (done >= total) this.loadSonic();
-        else if (this.sonic) this.sonic = { ...this.sonic, analyzed: this.sonic.total - total + done, running: true };
-      }),
-    ]);
-    this.loadSonic();
-    api.voiceStatus().then((v) => (this.voice = v)).catch(() => {});
-    api.aiSettings().then((a) => {
-      this.ai = a;
-      if (this.aiReady) {
-        this.loadAiMixes(false);
-        this.loadAiNew(false);
-      }
-    }).catch(() => {});
-    api.artistImages().then((m) => (this.artistImages = m)).catch(() => {});
-    // The mini player is another window: follow a theme changed in the main one.
-    window.addEventListener("storage", (e) => e.key === "cadence-theme" && (this.theme = savedTheme()));
-    // Whether a pointer is held (a sound slider may be mid-drag): see `applyDeviceDsp`.
-    this.watchPointer();
-    this.loadMarks();
-    api.sleepTimer().then((t) => (this.sleepEndsAt = t)).catch(() => {});
-    // The day's snapshot may have started before this window was listening.
-    api.backupInfo().then((b) => {
-      if (b?.running) this.backupRunning = true;
-      // A restore cut short was dealt with at this start: said once (the Backup section keeps it).
-      announceInterrupted(b, (m) => this.showToast(m, null, 12000));
-    }).catch(() => {});
-    api.skips().then((s) => {
-      this.skipped = s.ids;
-      this.skipInstrumentals = s.instrumentals;
-    }).catch(() => {});
+    await bindAllEvents(this);
+    loadStartupExtras(this);
     const [lib, folders, status, dsp, history, playlists] = await Promise.all([
       api.library(),
       api.folders(),
@@ -1080,16 +755,14 @@ class AppState {
     this.setLibrary(lib);
     void this.loadIdentity();
     this.folders = folders;
-    // An update that came in meanwhile is newer.
     if (!this.status) this.applyStatus(status);
     this.dsp = dsp;
     this.loaded = true;
-    // Needs Attention's count, after the first screen is up.
     setTimeout(() => {
-      this.loadAttentionPrefs();
-      this.loadDuplicates();
-      this.loadHealth();
-      this.loadArtistPairsCount();
+      void this.loadAttentionPrefs();
+      void this.loadDuplicates();
+      void this.loadHealth();
+      void this.loadArtistPairsCount();
     }, 1500);
   }
 
@@ -1131,7 +804,7 @@ class AppState {
     if (lib && Array.isArray(lib.tracks) && Array.isArray(lib.albums)) this.setLibrary(lib);
   });
 
-  private applyStatus(s: Status) {
+  applyStatus(s: Status) {
     this.status = s;
     const albumId = s.index != null ? this.trackById.get(s.queue[s.index])?.albumId : undefined;
     if (albumId && this.sessionAlbums[0] !== albumId) this.sessionAlbums = [albumId, ...this.sessionAlbums.filter((a) => a !== albumId)].slice(0, 20);
@@ -1191,99 +864,26 @@ class AppState {
   async loadSonic() {
     const [status, mixes] = await Promise.all([api.sonicStatus(), api.soundMixes()]);
     this.sonic = status;
-    this.mixes = mixes;
+    if (Array.isArray(mixes)) this.mixes = mixes;
   }
 
-  async loadAiMixes(refresh: boolean) {
-    if (!this.aiReady || this.aiMixesState === "loading") return;
-    this.aiMixesState = "loading";
-    try {
-      this.aiMixes = await api.aiMixes(refresh);
-      this.aiMixesState = "idle";
-    } catch (e) {
-      this.aiMixesError = String(e);
-      this.aiMixesState = "error";
-    }
+  loadAiMixes(refresh: boolean) {
+    return runLoadAiMixes(this, refresh);
   }
-
-  /** Discover's page opened: the listener's top artists and genres, and the last search. */
-  async loadDiscover() {
-    this.profile = await api.listeningProfile();
-    if (!this.discover) {
-      const last = await api.aiRecommended();
-      if (last.picks.length) this.discover = last;
-    }
+  loadDiscover() {
+    return runLoadDiscover(this);
   }
-
-  /** Today's picks: from the day's cache, or found now (once a day; `refresh` for new ones). */
-  async loadDaily(refresh: boolean) {
-    if (!this.aiReady || this.dailyState === "loading" || this.aiNewState === "loading") return;
-    this.dailyState = "loading";
-    this.dailyError = "";
-    // Home's "New music for you" shows the same list (see loadAiNew).
-    this.aiNewState = "loading";
-    try {
-      this.daily = await api.aiDailyPicks(refresh);
-      this.aiNew = this.daily.picks;
-      this.dailyState = "idle";
-      this.aiNewState = "idle";
-    } catch (e) {
-      this.dailyError = String(e);
-      this.dailyState = "error";
-      this.aiNewError = String(e);
-      this.aiNewState = "error";
-    }
+  loadDaily(refresh: boolean) {
+    return runLoadDaily(this, refresh);
   }
-
-  /** The library changed: Discover's and Home's suggestions without the songs it has now. */
-  async dropOwnedSuggestions() {
-    const [daily, found, aiNew] = [this.daily, this.discover, this.aiNew];
-    const still = (picks: import("./api").NewSong[]) => (picks.length ? api.aiStillNew(picks) : Promise.resolve(picks));
-    try {
-      const [d, f, n] = await Promise.all([still(daily?.picks ?? []), still(found?.picks ?? []), still(aiNew)]);
-      // Unless new ones came in meanwhile.
-      if (daily && this.daily === daily) this.daily = { ...daily, picks: d };
-      if (found && this.discover === found) this.discover = { ...found, picks: f };
-      if (this.aiNew === aiNew) this.aiNew = n;
-    } catch {
-      // Kept as they are.
-    }
+  dropOwnedSuggestions() {
+    return runDropOwnedSuggestions(this);
   }
-
-  /** Discover: new songs for this month's listening, an artist, a genre or a request in words. */
-  async recommend(basis: import("./api").DiscoverBasis, value: string) {
-    if (!this.aiReady || this.discoverState === "loading") return;
-    this.discoverState = "loading";
-    this.discoverError = "";
-    try {
-      this.discover = await api.aiRecommend(basis, value);
-      this.discoverState = "idle";
-    } catch (e) {
-      this.discoverError = String(e);
-      this.discoverState = "error";
-    }
+  recommend(basis: import("./api").DiscoverBasis, value: string) {
+    return runRecommend(this, basis, value);
   }
-
-  async loadAiNew(refresh: boolean) {
-    if (!this.aiReady || this.aiNewState === "loading" || this.dailyState === "loading") return;
-    this.aiNewState = "loading";
-    // Home's "New music for you" and Discover's "Today's picks" are the same list (the engine's
-    // ai_discover is ai_daily_picks without the details): both are set from one answer, so new
-    // ones found here show on Discover too.
-    this.dailyState = "loading";
-    this.dailyError = "";
-    try {
-      const daily = await api.aiDailyPicks(refresh);
-      this.daily = daily;
-      this.aiNew = daily.picks;
-      this.aiNewState = "idle";
-      this.dailyState = "idle";
-    } catch (e) {
-      this.aiNewError = String(e);
-      this.aiNewState = "error";
-      this.dailyError = String(e);
-      this.dailyState = "error";
-    }
+  loadAiNew(refresh: boolean) {
+    return runLoadAiNew(this, refresh);
   }
 
   async saveAiSettings(settings: AiSettings) {
@@ -1306,9 +906,11 @@ class AppState {
     return mix.trackIds.map((id) => this.trackById.get(id)).filter((t): t is Track => !!t);
   }
 
-  private setLibrary(lib: Snapshot) {
+  setLibrary(lib: Snapshot | null | undefined) {
+    if (!lib || !Array.isArray(lib.tracks) || !Array.isArray(lib.albums)) return;
     this.tracks = lib.tracks;
     this.albums = lib.albums;
+    if (lib.tracks.length >= 8 && !this.aiMixes.length) void this.loadAiMixes(false);
   }
 
   /** The section a page starts: top-level pages and playlists are their own, others keep the
@@ -1728,13 +1330,15 @@ class AppState {
   private dspGen: number | undefined;
   private dspTimer: ReturnType<typeof setTimeout> | undefined;
   /** The device (or its profile) changed and its settings are being asked for. */
-  private dspStale = false;
-  /** Numbers the requests for the settings: only the newest answer is used. */
-  private dspSeq = 0;
-  /** A pointer is held down in the window (a slider may be mid-drag). */
+  dspStale = false;
+  dspSeq = 0;
   private pointerHeld = false;
-  /** The new device's settings, waiting for the pointer to be let go. */
   private deferredDsp: DspSettings | null = null;
+  clearPendingDsp() {
+    clearTimeout(this.dspTimer);
+    this.dspTimer = undefined;
+    this.deferredDsp = null;
+  }
 
   /** The settings of the device now in use, asked for after a device or profile change. */
   private reloadDsp(retry = true) {
@@ -1766,7 +1370,7 @@ class AppState {
     this.dspStale = false;
   }
 
-  private watchPointer() {
+  watchPointer() {
     if (typeof window === "undefined") return;
     const up = () => {
       this.pointerHeld = false;
@@ -1785,54 +1389,8 @@ class AppState {
    * for again (the app has already put the restored settings to use). The pages' own copies
    * (Settings' toggles, the Sound page's options) follow `restored`.
    */
-  async reloadAfterRestore() {
-    // An edit waiting to be sent would undo the restored sound settings.
-    clearTimeout(this.dspTimer);
-    this.dspTimer = undefined;
-    this.deferredDsp = null;
-    const dspSeq = ++this.dspSeq;
-    const get = <T,>(p: Promise<T>): Promise<T | undefined> => p.then((v) => v ?? undefined, () => undefined);
-    const [lib, folders, status, dsp, history, playlists, marks, skips, ai, images, sleep, prefs] = await Promise.all([
-      get(api.library()),
-      get(api.folders()),
-      get(api.status()),
-      get(api.dsp()),
-      get(api.history()),
-      get(api.playlists()),
-      get(api.marks()),
-      get(api.skips()),
-      get(api.aiSettings()),
-      get(api.artistImages()),
-      get(api.sleepTimer()),
-      get(api.attentionState()),
-    ]);
-    if (lib && Array.isArray(lib.tracks) && Array.isArray(lib.albums)) this.setLibrary(lib);
-    if (Array.isArray(folders)) this.folders = folders;
-    if (history) this.listening = history;
-    if (Array.isArray(playlists)) this.playlists = playlists;
-    if (marks) this.marks = marks;
-    if (skips) {
-      this.skipped = Array.isArray(skips.ids) ? skips.ids : [];
-      this.skipInstrumentals = !!skips.instrumentals;
-    }
-    if (ai) this.ai = ai;
-    if (images) this.artistImages = images;
-    this.sleepEndsAt = sleep ?? null;
-    if (prefs) this.attentionPrefs = prefs;
-    if (dsp && dspSeq === this.dspSeq) {
-      this.dsp = dsp;
-      this.dspStale = false;
-    }
-    // The queue, the position and the device (a device change here asks for its settings itself).
-    if (status && Array.isArray(status.queue)) this.applyStatus(status);
-    void this.identityRun();
-    this.searchKeysOutdated();
-    api.voiceStatus().then((v) => v && (this.voice = v)).catch(() => {});
-    this.loadDuplicates().catch(() => {});
-    this.loadHealth().catch(() => {});
-    this.loadArtistPairsCount().catch(() => {});
-    if (this.aiReady && !this.aiMixes.length) this.loadAiMixes(false);
-    this.restored++;
+  reloadAfterRestore() {
+    return runReloadAfterRestore(this);
   }
   /** Counts the backup restores (pages re-read their own copies of settings when it moves). */
   restored = $state(0);
@@ -1878,85 +1436,9 @@ class AppState {
   }
 }
 
-function label(tracks: Track[], quoted = false) {
-  if (tracks.length !== 1) return `${tracks.length} songs`;
-  return quoted ? `“${tracks[0].title}”` : tracks[0].title;
-}
-
-/** "Song (Instrumental)", "Song - Off Vocal", "Song (Karaoke Ver.)"… (matches the engine's rule). */
-/**
- * Artist entries written several ways (one `ArtistGroup` of `groupOf`) merged into one: shown
- * under the spelling with most songs (ties: the order the app lists the spellings in), with every
- * album once and the other spellings in `also`.
- */
-export function mergeSpellings(entries: Artist[], groupOf: Map<string, ArtistGroup>): Artist[] {
-  if (!groupOf.size) return entries;
-  const out: Artist[] = [];
-  const byGroup = new Map<ArtistGroup, Artist[]>();
-  for (const e of entries) {
-    const g = groupOf.get(e.name.toLowerCase());
-    if (!g) out.push(e);
-    else byGroup.set(g, [...(byGroup.get(g) ?? []), e]);
-  }
-  for (const [g, list] of byGroup) {
-    const rank = (n: string) => {
-      const i = g.names.findIndex((x) => x.toLowerCase() === n.toLowerCase());
-      return i < 0 ? Infinity : i;
-    };
-    const best = [...list].sort((a, b) => b.trackCount - a.trackCount || rank(a.name) - rank(b.name))[0];
-    const seen = new Set<string>();
-    const albums: Album[] = [];
-    for (const e of list) for (const al of e.albums) if (!seen.has(al.id)) (seen.add(al.id), albums.push(al));
-    const also: string[] = [];
-    for (const n of g.names) {
-      const k = n.toLowerCase();
-      if (k !== best.name.toLowerCase() && !also.some((x) => x.toLowerCase() === k)) also.push(n);
-    }
-    out.push({ name: best.name, albums, trackCount: albums.reduce((s, a) => s + a.trackIds.length, 0), also });
-  }
-  return out;
-}
-
-export function isInstrumental(title: string): boolean {
-  const t = title.toLowerCase();
-  return ["instrumental", "off vocal", "off-vocal", "offvocal", "karaoke", "backing track", "(inst", "[inst", "- inst", "inst.)", "inst.]"].some((w) => t.includes(w));
-}
-
-export function shuffled<T>(list: T[]): T[] {
-  const a = [...list];
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  return a;
-}
-
 export const app = new AppState();
-
-export interface SignalPath {
-  /** "bitperfect": untouched to the device; "lossless": untouched by Cadence; "enhanced": Cadence processes it. */
-  tier: "bitperfect" | "lossless" | "enhanced";
-  label: string;
-  steps: string[];
-}
 
 /** Plain-language description of everything between the file and the speakers. */
 export function signalPath(s: Status | null): SignalPath | null {
-  const o = s?.output;
-  const src = s?.source;
-  if (!s || !o?.device || !src) return null;
-  const steps: string[] = [];
-  if (o.leveling != null && o.leveling !== 0) steps.push(`Leveling ${db(o.leveling)}`);
-  if (app.dsp?.vocalCut) steps.push(`Vocals ${Math.round((1 - app.dsp.vocalCut) * 100)}%`);
-  if (o.tone) steps.push(o.tone.smart ? "Smart EQ" : "Loudness compensation");
-  if (o.eq) steps.push(o.eqHeadroom < 0 ? `EQ (pre-amp ${db(o.eqHeadroom)})` : "EQ");
-  if (o.crossfeed) steps.push("Crossfeed");
-  if (o.remixing) steps.push(`${src.channels} → ${o.channels} channels`);
-  if (o.resampling) steps.push(`${khz(src.sampleRate)} → ${khz(o.sampleRate)}`);
-  if (s.volume < 1) steps.push(`Volume ${Math.round(Math.sqrt(s.volume) * 100)}%`);
-  if (o.deviceVolumeDb != null) steps.push(`DAC volume ${db(o.deviceVolumeDb)}`);
-  if (o.bitPerfect) return { tier: "bitperfect", label: "Bit-perfect", steps };
-  const mixer = systemMixer[0].toUpperCase() + systemMixer.slice(1);
-  if (o.unaltered) return { tier: "lossless", label: "Lossless", steps: ["Unaltered by Cadence", ...(o.mode === "shared" ? [mixer] : [])] };
-  return { tier: "enhanced", label: "Enhanced", steps: [...steps, ...(o.mode === "shared" ? [mixer] : [])] };
+  return buildSignalPath(s, app.dsp?.vocalCut ?? 0);
 }

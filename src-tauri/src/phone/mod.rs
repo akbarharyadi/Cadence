@@ -13,6 +13,8 @@ pub mod manifest;
 pub mod pair_link;
 pub mod plan;
 pub mod select;
+pub mod smart;
+pub mod sync_data;
 pub mod sync_job;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod server;
@@ -135,12 +137,16 @@ pub struct Summary {
 fn chosen(ctx: &Ctx) -> (Choice, Vec<Track>, select::Picked) {
     let choice = load(&ctx.state.data_dir);
     let playlists = ctx.state.playlists.lock().items.clone();
-    let events = ctx.state.history.lock().events.clone();
+    let (events, history) = {
+        let h = ctx.state.history.lock();
+        (h.events.clone(), h.stats())
+    };
+    let marks = ctx.state.marks.lock().view();
     let skipped = ctx.state.settings.lock().skipped.clone();
     let ids = crate::identity::current();
     let lib = ctx.state.library.lock();
     let tracks = &lib.snapshot.tracks;
-    let input = select::Input { tracks, playlists: &playlists, events: &events, skipped: &skipped, ids: &ids, now: now() };
+    let input = select::Input { tracks, playlists: &playlists, events: &events, history: &history, marks: &marks, skipped: &skipped, ids: &ids, now: now() };
     let picked = select::pick(&choice, &input);
     let by_id: HashMap<&str, &Track> = tracks.iter().map(|t| (t.id.as_str(), t)).collect();
     let songs = picked.songs.iter().filter_map(|id| by_id.get(id.as_str()).map(|t| (*t).clone())).collect();

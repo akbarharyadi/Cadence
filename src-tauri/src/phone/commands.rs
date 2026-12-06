@@ -84,6 +84,7 @@ pub struct LinkView {
     pub songs: usize,
     pub last_sync: u64,
     pub last_result: String,
+    pub auto_sync: bool,
 }
 
 pub fn link_view(ctx: &Ctx) -> LinkView {
@@ -98,7 +99,14 @@ pub fn link_view(ctx: &Ctx) -> LinkView {
         songs: ledger.files.len(),
         last_sync: ledger.last_sync,
         last_result: ledger.last_result,
+        auto_sync: ctx.state.settings.lock().phone_auto_sync,
     }
+}
+
+pub fn set_auto_sync(ctx: &Ctx, enabled: bool) -> LinkView {
+    ctx.state.settings.lock().phone_auto_sync = enabled;
+    ctx.state.save_settings_later();
+    link_view(ctx)
 }
 
 /// What a pairing link (from a QR code) offers, for the phone to ask about before pairing.

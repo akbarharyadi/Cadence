@@ -26,6 +26,9 @@ struct Entry {
     /// kept): a song whose file is only out of reach isn't followed to a look-alike.
     #[serde(skip_serializing_if = "String::is_empty")]
     path: String,
+    /// Unix seconds of the last change (0 for marks saved before sync timestamps existed).
+    #[serde(default)]
+    changed: u64,
 }
 
 /// The same mark of the same song (where its file is doesn't matter: `take_back` compares marks
@@ -75,9 +78,26 @@ pub struct Mark {
     pub loved: bool,
 }
 
+/// One song's mark (active or recently cleared) for syncing with a paired phone.
+#[derive(Clone, Debug)]
+pub struct SyncEntry {
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: f64,
+    pub rating: u8,
+    pub loved: bool,
+    pub changed: u64,
+}
+
+const TOMBSTONE_SECS: u64 = 90 * 86_400;
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Marks {
     items: HashMap<String, Entry>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    cleared: HashMap<String, Entry>,
 }
 
 impl Marks {
@@ -89,22 +109,72 @@ impl Marks {
     }
 
     pub fn set_rating(&mut self, t: &Track, rating: u8) {
+        let now = crate::history::now();
         let e = self.items.entry(t.id.clone()).or_insert_with(|| Entry::of(t));
         e.rating = rating.min(5);
-        self.tidy(&t.id);
+        e.changed = now;
+        self.cleared.remove(&t.id);
+        self.tidy(&t.id, now);
     }
 
     pub fn set_loved(&mut self, t: &Track, loved: bool) {
+        let now = crate::history::now();
         let e = self.items.entry(t.id.clone()).or_insert_with(|| Entry::of(t));
         e.loved = loved;
-        self.tidy(&t.id);
+        e.changed = now;
+        self.cleared.remove(&t.id);
+        self.tidy(&t.id, now);
     }
 
-    /// Entries with nothing set are dropped.
-    fn tidy(&mut self, id: &str) {
+    /// Entries with nothing set are moved to 90-day cleared tombstones so un-hearts sync too.
+    fn tidy(&mut self, id: &str, now: u64) {
         if self.items.get(id).is_some_and(Entry::is_empty) {
-            self.items.remove(id);
+            if let Some(mut old) = self.items.remove(id) {
+                old.changed = now;
+                self.cleared.insert(id.to_string(), old);
+            }
+            self.cleared.retain(|_, e| e.changed.saturating_add(TOMBSTONE_SECS) >= now);
         }
+    }
+
+    /// All active and recently cleared marks for phone sync.
+    pub fn sync_entries(&self) -> Vec<SyncEntry> {
+        let to_entry = |(id, e): (&String, &Entry)| SyncEntry {
+            track_id: id.clone(),
+            title: e.title.clone(),
+            artist: e.artist.clone(),
+            album: e.album.clone(),
+            duration: e.duration,
+            rating: e.rating,
+            loved: e.loved,
+            changed: e.changed,
+        };
+        self.items.iter().map(to_entry).chain(self.cleared.iter().map(to_entry)).collect()
+    }
+
+    /// Last-write-wins merge of a mark received from a paired device.
+    pub fn apply_sync(&mut self, t: &Track, rating: u8, loved: bool, changed: u64) -> bool {
+        let rating = rating.min(5);
+        let local_changed = self.items.get(&t.id).or_else(|| self.cleared.get(&t.id)).map_or(0, |e| e.changed);
+        let first_legacy = changed == 0 && local_changed == 0 && !self.items.contains_key(&t.id) && (rating > 0 || loved);
+        if changed <= local_changed && !first_legacy {
+            return false;
+        }
+        if rating == 0 && !loved {
+            let had = self.items.remove(&t.id);
+            let mut e = had.unwrap_or_else(|| Entry::of(t));
+            e.rating = 0;
+            e.loved = false;
+            e.changed = changed;
+            self.cleared.insert(t.id.clone(), e);
+            return true;
+        }
+        let e = self.items.entry(t.id.clone()).or_insert_with(|| Entry::of(t));
+        e.rating = rating;
+        e.loved = loved;
+        e.changed = changed;
+        self.cleared.remove(&t.id);
+        true
     }
 
     /// A removed copy's favourite and rating go to the copy that stays (the higher rating, a
@@ -342,7 +412,7 @@ mod tests {
         let mut m = Marks::default();
         m.set_rating(&gone, 4);
         let p = m.pass_on("lossy", &kept).unwrap();
-        let mut changed = Marks { items: m.items.clone() };
+        let mut changed = Marks { items: m.items.clone(), ..Default::default() };
         m.take_back(&p);
         assert!(!m.view().contains_key("flac"));
         changed.set_loved(&kept, true);
@@ -368,5 +438,20 @@ mod tests {
         m.set_rating(&twin, 2);
         assert_eq!(relink(&mut m, &[twin]), 0);
         assert_eq!(m.view()["twin"].rating, 2);
+    }
+
+    #[test]
+    fn sync_merges_marks_last_write_wins_and_clears() {
+        let t = song("s1", "Lemon", "Kenshi Yonezu", "Lemon", 255.0);
+        let mut m = Marks::default();
+        assert!(m.apply_sync(&t, 4, true, 100));
+        assert_eq!((m.view()["s1"].rating, m.view()["s1"].loved), (4, true));
+        // Older update is ignored.
+        assert!(!m.apply_sync(&t, 1, false, 50));
+        assert_eq!(m.view()["s1"].rating, 4);
+        // Newer clear removes the mark and records a tombstone.
+        assert!(m.apply_sync(&t, 0, false, 200));
+        assert!(!m.view().contains_key("s1"));
+        assert!(m.sync_entries().iter().any(|e| e.track_id == "s1" && e.changed == 200 && !e.loved && e.rating == 0));
     }
 }

@@ -5,7 +5,7 @@
 
 import { listen } from "@tauri-apps/api/event";
 import { api } from "#lib/api.js";
-import type { PhoneKeysJob, PhoneKept, PhoneKind, PhoneOffer, PhoneSyncJob } from "#lib/phone.js";
+import type { PhoneKeysJob, PhoneKept, PhoneKind, PhoneLink, PhoneOffer, PhoneSyncJob } from "#lib/phone.js";
 import type { AndroidBridge, MenuItem } from "#lib/store.svelte.js";
 
 export const onPhone = typeof navigator !== "undefined" && /Android|iPhone|iPad/.test(navigator.userAgent);
@@ -29,7 +29,14 @@ export function phoneName(ua = typeof navigator !== "undefined" ? navigator.user
 export function syncLine(j: PhoneSyncJob): string {
   if (j.phase === "connecting") return "Connecting to your computer";
   if (j.phase === "removing") return "Removing songs no longer chosen";
+  if (j.phase === "syncing") return "Syncing plays, favorites and playlists";
   return j.current ? `${j.done + 1} of ${j.total}: ${j.current}` : `${j.done} of ${j.total}`;
+}
+
+/** Whether automatic sync should run now (paired, enabled, charging on Wi-Fi, idle, 30-min cooldown). */
+export function shouldAutoSync(link: PhoneLink | null, chargingOnWifi: boolean, running: boolean, nowSecs: number): boolean {
+  if (!link?.supported || !link.paired || !link.autoSync || !chargingOnWifi || running) return false;
+  return nowSecs - link.lastSync >= 1800;
 }
 
 /** What the window does after a pairing link: say why it wasn't taken, or that it paired. */
@@ -64,11 +71,27 @@ class PhoneSync {
     this.#started = true;
     if (onPhone) {
       void listen<PhoneSyncJob>("phone-sync-progress", (e) => this.onSync(e.payload));
+      void this.maybeAutoSync();
+      if (typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && void this.maybeAutoSync());
+      }
       return;
     }
     void this.refresh();
     void listen("phone-changed", () => void this.refresh());
     void listen<PhoneKeysJob>("phone-keys-progress", (e) => (this.keysJob = e.payload?.running ? e.payload : null));
+  }
+
+  async maybeAutoSync() {
+    if (!onPhone || this.syncJob || !bridge()?.isChargingOnWifi?.()) return;
+    try {
+      const link = await api.phoneLink();
+      if (shouldAutoSync(link, true, !!this.syncJob, Math.floor(Date.now() / 1000))) {
+        await api.phoneSyncNow();
+      }
+    } catch {
+      // Auto-sync tries quietly; manual Sync now reports errors.
+    }
   }
 
   /** The phone: follows pairing links the camera opens (also the one Cadence was started with). */

@@ -1,5 +1,6 @@
 // Smart playlist rules: which songs match, in what order.
 import type { HistoryStats, Mark, Track } from "./api";
+import { genreMatches } from "./genres";
 
 export type Field =
   | "title"
@@ -125,7 +126,8 @@ function test(t: Track, r: Rule, h: HistoryStats | null, marks: Marks, now: numb
     return r.value === "no" ? !yes : yes;
   }
   if (kind === "text") {
-    const v = (t[r.field as "title" | "artist" | "albumArtist" | "album" | "genre" | "codec"] ?? "").toLowerCase();
+    if (r.field === "genre") return genreMatches(t.genre ?? "", r.value, r.op as "contains" | "notContains" | "is");
+    const v = (t[r.field as "title" | "artist" | "albumArtist" | "album" | "codec"] ?? "").toLowerCase();
     const q = r.value.trim().toLowerCase();
     if (r.op === "contains") return v.includes(q);
     if (r.op === "notContains") return !v.includes(q);

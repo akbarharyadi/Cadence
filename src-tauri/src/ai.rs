@@ -1078,6 +1078,11 @@ pub fn daily_mixes(
     Ok(mixes)
 }
 
+/// Today's mixes built straight from the local pools (when the AI DJ is off or unavailable).
+pub fn local_daily_mixes(pools: &[Pool]) -> Vec<AiMix> {
+    fit_to_pools(pools, &[])
+}
+
 fn fit_to_pools(pools: &[Pool], answers: &[&Value]) -> Vec<AiMix> {
     let all: Vec<Candidate> = pools.iter().flat_map(|p| p.songs.iter().cloned()).collect();
     let mut mixes = Vec::new();
@@ -1513,5 +1518,41 @@ mod tests {
         let v = extract_json("<think>maybe {a}</think>\n```json\n{\"ids\":[1,2]}\n```").unwrap();
         assert_eq!(v["ids"][1], 2);
         assert!(extract_json("no json here").is_none());
+    }
+
+    #[test]
+    fn local_daily_mixes_builds_distinct_mixes_from_pools() {
+        let mk_pool = |lane: crate::lanes::Lane, prefix: &str, artists: &[&str]| Pool {
+            lane,
+            note: String::new(),
+            songs: artists
+                .iter()
+                .enumerate()
+                .map(|(i, a)| Candidate {
+                    track: Track {
+                        id: format!("{prefix}{i}"),
+                        title: format!("Song {i}"),
+                        artist: (*a).into(),
+                        album: format!("Album {i}"),
+                        year: Some(2024),
+                        duration: 200.0,
+                        ..Default::default()
+                    },
+                    sound: None,
+                })
+                .collect(),
+        };
+        let pools = vec![
+            mk_pool(crate::lanes::Lane::RightNow, "a", &["A", "A", "A", "A", "B", "B", "C", "D", "E", "F"]),
+            mk_pool(crate::lanes::Lane::OnRepeat, "b", &["G", "H", "I", "J", "K", "L", "M", "N"]),
+        ];
+        let mixes = local_daily_mixes(&pools);
+        assert_eq!(mixes.len(), 2);
+        assert_eq!(mixes[0].lane, "Right now");
+        assert_eq!(mixes[1].lane, "On repeat");
+        assert!(mixes[0].reason.chars().next().is_some_and(|c| c.is_uppercase()));
+        assert!(mixes[0].track_ids.len() >= 6 && mixes[0].track_ids.len() <= 12);
+        // At most 3 songs per artist in a pool mix.
+        assert!(mixes[0].track_ids.iter().filter(|id| id.starts_with('a') && *id <= &"a3".to_string()).count() <= 3);
     }
 }

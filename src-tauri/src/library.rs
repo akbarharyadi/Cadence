@@ -16,10 +16,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::loudness::{GainInfo, SongGain, parse_tag_number};
 
+pub mod api;
+pub mod edit_api;
+pub mod remove_skipped;
 mod rescan;
 
 pub const AUDIO_EXTENSIONS: &[&str] = &[
-    "flac", "mp3", "m4a", "alac", "aac", "wav", "aif", "aiff", "ogg", "oga", "mka",
+    "flac", "mp3", "m4a", "alac", "aac", "wav", "aif", "aiff", "ogg", "oga", "opus", "mka",
 ];
 const LOSSLESS: &[&str] = &["FLAC", "ALAC", "WAV", "AIFF", "PCM"];
 const COVER_NAMES: &[&str] = &["cover", "folder", "front", "album", "artwork"];
@@ -942,5 +945,11 @@ mod scan_tests {
         write_art("a1", &std::fs::read(music.join("cover.jpg")).unwrap(), &art);
         assert!(!art.join("a1.colors").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opus_files_are_recognized_as_lossy_audio() {
+        assert!(AUDIO_EXTENSIONS.contains(&"opus"));
+        assert!(!LOSSLESS.contains(&"OPUS"));
     }
 }

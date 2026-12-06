@@ -34,6 +34,8 @@ pub struct Ledger {
     pub files: BTreeMap<String, Held>,
     /// Unix seconds of the last sync that finished, and what it did, in words.
     pub last_sync: u64,
+    /// Unix seconds of the last listening-data exchange.
+    pub last_data_sync: u64,
     pub last_result: String,
 }
 

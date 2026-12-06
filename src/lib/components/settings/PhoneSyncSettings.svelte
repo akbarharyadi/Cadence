@@ -115,7 +115,7 @@
     {#if summary.songs}{plural(summary.songs, "song")}, {size(summary.bytes)}.{:else}Nothing chosen yet.{/if}
     {#if summary.pending}<span class="secondary">{plural(summary.pending, "song")} still being prepared; they go on a later sync.</span>{/if}
     {#if summary.leftOut}<span class="secondary">{plural(summary.leftOut, "song")} from albums stored as one file can't be sent yet.</span>{/if}
-    {#if summary.notSentPlaylists}<span class="secondary">{plural(summary.notSentPlaylists, "smart playlist")} can't be sent yet.</span>{/if}
+    {#if summary.notSentPlaylists}<span class="secondary">{plural(summary.notSentPlaylists, "chosen playlist")} couldn't be sent.</span>{/if}
   </p>
 {/if}
 {#if phoneSync.keysJob}

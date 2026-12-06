@@ -4,6 +4,7 @@
   import { api, artUrl, type ListeningStats, type StatItem, type StatsRange } from "#lib/api.js";
   import Icon from "#lib/components/Icon.svelte";
   import Segmented from "#lib/components/Segmented.svelte";
+  import YearInReview from "./stats/YearInReview.svelte";
   import { app } from "#lib/store.svelte.js";
 
   let range = $state<StatsRange>("month");
@@ -176,6 +177,9 @@
     {#if stats.plays === 0}
       <p class="empty">Nothing played {range === "week" ? "this week" : range === "month" ? "this month" : range === "year" ? "this year" : "yet"}. Play some music and it shows up here.</p>
     {:else}
+      {#if stats.range === "year"}
+        <YearInReview {stats} onOpenArtist={(artist) => app.go({ name: "artist", artist })} onOpenAlbum={(id) => app.go({ name: "album", id })} onPlaySong={playSong} />
+      {/if}
       <div class="tabs">
         <Segmented
           label="Top"

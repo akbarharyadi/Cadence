@@ -30,6 +30,9 @@ pub mod tone;
 pub mod karaoke;
 mod safety;
 mod opened;
+mod commands;
+mod device_ctl;
+mod status;
 mod limiter;
 #[cfg(test)]
 mod safety_tests;
@@ -634,6 +637,10 @@ struct Worker {
     decoding: bool,
     /// Linear gain for the song being decoded.
     gain: f32,
+    /// Target linear gain for live Sound Check / tone transitions (glides smoothly from `gain`).
+    gain_target: f32,
+    /// Linear gain change per second during a live transition (0.0 when settled).
+    gain_step_per_sec: f32,
     /// Frames of the current song decoded so far (to know when a crossfade should begin).
     dec_frames: u64,
     crossfade_settings: CrossfadeSettings,
@@ -814,94 +821,35 @@ impl Worker {
     ) -> Self {
         let applied_dsp = dsp.clone();
         Self {
-            rx,
-            shared,
-            status,
-            on_status,
-            out: None,
-            queue: Vec::new(),
-            play_index: None,
-            position: 0.0,
-            dec: None,
-            dec_index: 0,
-            decoding: false,
-            gain: 1.0,
-            dec_frames: 0,
-            crossfade_settings: dsp.crossfade,
-            crossfade: None,
-            crossfade_checked: None,
-            carry: Vec::new(),
-            carry_rate: 0,
-            fade_in: None,
-            leveling: dsp.leveling,
-            tone_settings: dsp.tone,
-            tone_eq: Equalizer::new(EqSettings::default(), 2, 44_100),
-            vocals: karaoke::VocalCut::new(dsp.vocal_cut),
-            eq: Equalizer::new(dsp.eq, 2, 44_100),
-            crossfeed: Crossfeed::new(dsp.crossfeed, 44_100),
-            limiter: limiter::Limiter::new(),
-            resampler: None,
-            written: 0,
-            boundaries: Vec::new(),
-            pending: Vec::new(),
-            mapped: Vec::new(),
-            repeat,
-            shuffle,
-            shuffle_mode: Default::default(),
-            unshuffled: Default::default(),
-            memory: Default::default(),
-            stop: None,
-            stop_mark: None,
-            autoplay: false,
-            autoplay_held: false,
-            albums: false,
-            ran_dry: false,
-            volume,
-            error: None,
-            skipped: None,
-            finished: false,
-            last_emit: Instant::now(),
-            last_clip: None,
-            exclusive: dsp.exclusive,
-            exclusive_rate: dsp.exclusive_rate,
-            switch_pending: None,
-            idle_since: None,
-            opened_at: None,
-            quick_failures: 0,
-            plain: false,
-            note: None,
-            peak: 0.0,
-            dirty: true,
-            choice: None,
-            device: None,
-            missing: None,
-            stand_in: false,
-            profiles: None,
-            profile_seq: 0,
-            list_devices: system_devices,
+            rx, shared, status, on_status, out: None, queue: Vec::new(), play_index: None,
+            position: 0.0, dec: None, dec_index: 0, decoding: false, gain: 1.0,
+            gain_target: 1.0, gain_step_per_sec: 0.0, dec_frames: 0,
+            crossfade_settings: dsp.crossfade, crossfade: None, crossfade_checked: None,
+            carry: Vec::new(), carry_rate: 0, fade_in: None, leveling: dsp.leveling,
+            tone_settings: dsp.tone, tone_eq: Equalizer::new(EqSettings::default(), 2, 44_100),
+            vocals: karaoke::VocalCut::new(dsp.vocal_cut), eq: Equalizer::new(dsp.eq, 2, 44_100),
+            crossfeed: Crossfeed::new(dsp.crossfeed, 44_100), limiter: limiter::Limiter::new(),
+            resampler: None, written: 0, boundaries: Vec::new(), pending: Vec::new(),
+            mapped: Vec::new(), repeat, shuffle, shuffle_mode: Default::default(),
+            unshuffled: Default::default(), memory: Default::default(), stop: None,
+            stop_mark: None, autoplay: false, autoplay_held: false, albums: false,
+            ran_dry: false, volume, error: None, skipped: None, finished: false,
+            last_emit: Instant::now(), last_clip: None, exclusive: dsp.exclusive,
+            exclusive_rate: dsp.exclusive_rate, switch_pending: None, idle_since: None,
+            opened_at: None, quick_failures: 0, plain: false, note: None, peak: 0.0,
+            dirty: true, choice: None, device: None, missing: None, stand_in: false,
+            profiles: None, profile_seq: 0, list_devices: system_devices,
             #[cfg(windows)]
             watcher: None,
             #[cfg(windows)]
             watch_next: Some(Instant::now()),
             #[cfg(windows)]
             watch_tries: 0,
-            events: None,
-            devices_seen: 0,
-            devices_seq: 0,
-            listed: devices::Present::default(),
-            listed_seen: None,
-            device_gen: Default::default(),
-            applied_dsp,
-            levels: Default::default(),
-            book_dirty: false,
-            book_sync: false,
-            notice: None,
-            auto_move: false,
-            hold: false,
-            open: None,
-            last_key: None,
-            heard: Default::default(),
-            queue_gen: 0,
+            events: None, devices_seen: 0, devices_seq: 0,
+            listed: devices::Present::default(), listed_seen: None,
+            device_gen: Default::default(), applied_dsp, levels: Default::default(),
+            book_dirty: false, book_sync: false, notice: None, auto_move: false, hold: false,
+            open: None, last_key: None, heard: Default::default(), queue_gen: 0,
             #[cfg(test)]
             null_output: false,
             #[cfg(test)]
@@ -987,1149 +935,6 @@ impl Worker {
             };
             if self.dirty || self.last_emit.elapsed() >= Duration::from_millis(interval) {
                 self.emit();
-            }
-        }
-    }
-
-    // ---------- output device ----------
-
-    /// Opens the output: exclusive at `rate` when that's enabled (falling back to shared mode), else shared.
-    ///
-    /// Every output Cadence opens comes through here (whatever the reason: a song starting, a seek,
-    /// a rate switch, the device chosen, the default followed, the chosen device back, a mode
-    /// change, a fallback), and so through the hearing-safety rule (`hold_to_limit`) before the
-    /// first sample.
-    fn open_output(&mut self, rate: Option<u32>) {
-        // Release the current device first: exclusive mode needs it free. (What was open decides
-        // whether this is a new generation: `opened`.)
-        let previous = self.close_output();
-        // The last output held for a while: earlier failures right after opening don't count any more.
-        if !self.opened_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
-            self.quick_failures = 0;
-        }
-        let auto_move = std::mem::take(&mut self.auto_move);
-        // Which device (None: the system default, the platform's own way).
-        let Ok(device) = self.device_to_open() else {
-            self.dirty = true;
-            return;
-        };
-        let before = self.volume;
-        // What was recorded on it, read before anything is written for it (the move below writes
-        // its profile): nothing written for this open can raise its own limit.
-        let key = self.key_for(device.as_ref(), previous.as_ref());
-        let rec = self.recorded(key.as_deref());
-        // Another device: its own sound settings first (Direct output is one of them).
-        let moved = match &device {
-            Some(d) => self.switched_to(d),
-            None => false,
-        };
-        // The mode it opens in (falling back to the mixer only ever makes it quieter).
-        let direct = self.exclusive && !self.plain && rate.is_some();
-        self.hold_to_limit(rec, direct, before);
-        if moved && auto_move {
-            self.hold_if_unsafe(rec.get(direct).is_some(), before, device.as_ref());
-        }
-        // A level is recorded only once it's open, in the mode it really runs in (`opened`).
-        let opening = opened::Opening { key, rec, previous };
-        #[cfg(test)]
-        if self.null_output && self.fail_opens {
-            let chosen = !self.stand_in && device.as_ref().is_some_and(|d| self.choice.as_ref().is_some_and(|c| c.id == d.id));
-            self.open_failed(device, chosen, anyhow::anyhow!("the test device won't open"));
-            self.dirty = true;
-            return;
-        }
-        #[cfg(test)]
-        if self.null_output {
-            let (prod, _) = ringbuf::traits::Split::split(ringbuf::HeapRb::<f32>::new(1 << 16));
-            let exclusive = direct && !self.direct_fails;
-            let out = Output { backend: output::Backend::Null, prod, rate: rate.unwrap_or(44_100), channels: 2, device: format!("test exclusive={exclusive}"), bits: None };
-            self.opened(out, exclusive, opening);
-            self.opens += 1;
-            return;
-        }
-        // Windows always names the device (also the default: see `devices`); elsewhere the system
-        // default is opened as before, so it keeps following the system's own changes.
-        let mut id: Option<&str> = match &device {
-            Some(d) if cfg!(windows) || (self.choice.is_some() && !self.stand_in) => Some(d.id.as_str()),
-            _ => None,
-        };
-        // Linux: a sound card's raw entry can't be opened through the mixer while PipeWire or
-        // PulseAudio holds the card (only Direct output uses it): the system default instead.
-        const RAW_NOTE: &str = "can only be played on with Direct output (the sound server holds the card), so Cadence is playing on the system default.";
-        if self.note.as_deref().is_some_and(|n| n.ends_with(RAW_NOTE)) {
-            self.note = None;
-        }
-        if !direct && id.is_some_and(devices::raw_hardware) && devices::sound_server(&self.listed) {
-            let name = device.as_ref().map(|d| devices::display_name(&d.name)).unwrap_or_default();
-            log::warn!("{name} is a sound card's own entry, which the sound server holds: playing on the system default");
-            self.note = Some(format!("“{name}” {RAW_NOTE}"));
-            id = None;
-        }
-        let opened = match (self.exclusive, rate) {
-            _ if self.plain => output::open_shared(self.shared.clone(), id),
-            #[cfg(windows)]
-            (true, Some(rate)) => match exclusive::open(self.shared.clone(), self.device_rate(rate), id) {
-                Ok(o) => {
-                    self.note = None;
-                    Ok(o)
-                }
-                Err(e) => {
-                    log::warn!("exclusive mode failed: {e:#}");
-                    self.note = Some(format!(
-                        "Exclusive mode isn’t available right now ({e}), so Cadence is playing through the Windows mixer."
-                    ));
-                    output::open_shared(self.shared.clone(), id)
-                }
-            },
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            (true, Some(rate)) => match output::open_direct(self.shared.clone(), self.device_rate(rate), id) {
-                Ok(o) => {
-                    self.note = None;
-                    Ok(o)
-                }
-                Err(e) => {
-                    log::warn!("direct output failed: {e:#}");
-                    self.note = Some(format!(
-                        "Direct output isn’t available right now ({e}), so Cadence is playing through the system mixer."
-                    ));
-                    output::open_shared(self.shared.clone(), id)
-                }
-            },
-            // Android's own bit-perfect USB where the phone offers it, else Cadence's USB driver.
-            #[cfg(target_os = "android")]
-            (true, Some(rate)) => match android_direct::open(self.shared.clone(), self.device_rate(rate)).or_else(|e| {
-                log::info!("no bit-perfect USB from Android ({e:#}); trying Cadence's own driver");
-                usb_dac::open(self.shared.clone(), self.device_rate(rate))
-            }) {
-                Ok(o) => {
-                    self.note = None;
-                    Ok(o)
-                }
-                Err(e) => {
-                    log::warn!("direct output failed: {e:#}");
-                    self.note = Some(format!(
-                        "Direct output isn’t available right now ({e}), so Cadence is playing through Android’s mixer, at the song’s own rate."
-                    ));
-                    android_direct::open_native(self.shared.clone(), self.device_rate(rate))
-                }
-            },
-            // Android's mixer takes each song at its own rate (see `android_direct::open_native`).
-            #[cfg(target_os = "android")]
-            (false, Some(rate)) => android_direct::open_native(self.shared.clone(), rate),
-            #[cfg(not(any(windows, target_os = "macos", target_os = "linux", target_os = "android")))]
-            (true, Some(_)) => {
-                self.note = Some("Direct output isn’t available here; Cadence is playing through the system mixer.".into());
-                output::open_shared(self.shared.clone(), id)
-            }
-            _ => output::open_shared(self.shared.clone(), id),
-        };
-        let chosen = !self.stand_in && id.is_some() && device.as_ref().is_some_and(|d| self.choice.as_ref().is_some_and(|c| c.id == d.id));
-        match opened {
-            Ok(out) => {
-                log::info!(
-                    "output: {} @ {} Hz, {} ch, exclusive={}",
-                    out.device,
-                    out.rate,
-                    out.channels,
-                    out.exclusive()
-                );
-                let real = out.exclusive();
-                self.opened(out, real, opening);
-                self.error = None;
-            }
-            Err(e) => self.open_failed(device, chosen, e),
-        }
-        self.dirty = true;
-    }
-
-    /// The output couldn't be opened on `device` (`chosen`: the device the listener chose).
-    fn open_failed(&mut self, device: Option<DeviceRef>, chosen: bool, e: anyhow::Error) {
-        self.close_output();
-        match device.filter(|_| chosen) {
-            Some(d) => {
-                // Still listed but gone (it was just unplugged, and the list hasn't caught up), or
-                // not taking streams for now: as if it weren't connected. Paused, and tried again
-                // when the system says devices changed (or Play is pressed); never another device.
-                log::warn!("{} couldn't be opened ({e:#}): waiting for it", d.name);
-                self.listed_seen = None;
-                let fallback = self.listed.default_name();
-                self.wait_for(d, fallback);
-            }
-            None => {
-                log::error!("no output device: {e:#}");
-                self.error = Some(format!("No audio output: {e}"));
-            }
-        }
-    }
-
-    /// The listener changed the sound settings (for the device open now).
-    fn user_dsp(&mut self, dsp: DspSettings) {
-        // A new loudness gain has to start at the current position, not half a second later.
-        if self.set_dsp(dsp) {
-            self.restart_here(None);
-        }
-        self.book_dirty = true;
-    }
-
-    /// Whether a command stamped `gen` is for the device (and mode) open now. One that isn't was
-    /// meant for the one before: dropped, and the settings are written back as they are in effect
-    /// (so the window shows what's heard).
-    fn for_this_device(&mut self, stamp: u64, what: &str) -> bool {
-        let now = self.device_gen.load(Ordering::Acquire);
-        if stamp == now {
-            return true;
-        }
-        log::info!("a {what} change meant for the output before ({stamp}, now {now}) was left out");
-        self.book_dirty = true;
-        self.book_sync = true;
-        false
-    }
-
-    /// Playback moved to another device or output mode: commands stamped before are stale.
-    fn next_device_gen(&mut self) {
-        self.device_gen.fetch_add(1, Ordering::AcqRel);
-        self.dirty = true;
-    }
-
-    /// Tells the book what's in effect now (it writes it into the settings).
-    fn sync_book(&mut self) {
-        self.book_dirty = false;
-        let in_use = std::mem::take(&mut self.book_sync);
-        // (A level only for the device open now, in the mode it really runs in: `opened`.)
-        let device = self.device.clone();
-        // (Nor a volume not recorded yet: `remember_level`.)
-        let mode = self.open_now().filter(|o| !o.unrecorded && o.key.is_some() && o.key.as_deref() == device.as_ref().map(|d| d.id.as_str())).map(|o| o.direct);
-        if let Some(b) = self.profiles.as_mut() {
-            b.applied(device.as_ref(), mode, &self.applied_dsp, self.volume, in_use);
-        }
-    }
-
-    /// Windows: starts the device watcher, and if it doesn't start, tries again a few times with
-    /// longer and longer waits (without it, following the system default and carrying on when the
-    /// chosen device is back don't work).
-    #[cfg(windows)]
-    fn keep_watching(&mut self) {
-        if self.watcher.is_some() || !self.watch_next.is_some_and(|t| Instant::now() >= t) {
-            return;
-        }
-        match devices::watch::start() {
-            Some(w) => {
-                if self.watch_tries > 0 {
-                    log::info!("hearing about output device changes now (after {} failed tries)", self.watch_tries);
-                }
-                self.events = Some(w.events.clone());
-                self.watcher = Some(w);
-                self.devices_seen = 0;
-                self.listed_seen = None;
-                self.watch_next = None;
-                if self.watch_tries > 0 {
-                    // Whatever changed meanwhile went unheard.
-                    self.devices_seq += 1;
-                    self.devices_changed(true);
-                }
-                self.watch_tries = 0;
-            }
-            None => {
-                self.watch_tries += 1;
-                self.watch_next = devices::watch_retry_delay(self.watch_tries).map(|d| {
-                    log::warn!("the output device watcher didn't start (try {}); trying again in {d:?}", self.watch_tries);
-                    Instant::now() + d
-                });
-                if self.watch_next.is_none() {
-                    log::error!(
-                        "the output device watcher couldn't be started after {} tries: until Cadence restarts it won't follow the system default, nor carry on by itself when the chosen device is back (the Sound page's device list and Play still find it)",
-                        self.watch_tries
-                    );
-                }
-            }
-        }
-    }
-
-    /// The device changed (unplugged, new default...): reopen and continue where we were.
-    fn recover_output(&mut self) {
-        // A device that fails as soon as it's opened would otherwise be reopened forever (e.g. a
-        // system that keeps interrupting a stream at the song's rate): fall back to plain shared mode.
-        let quick = self.opened_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
-        self.quick_failures = if quick { self.quick_failures + 1 } else { 0 };
-        #[cfg(target_os = "android")]
-        if let Some(o) = self.out.as_ref().filter(|_| quick) {
-            android_direct::interrupted(o);
-        }
-        if self.quick_failures >= 3 && !self.plain {
-            log::warn!("the output keeps failing right after opening; using plain shared mode");
-            self.plain = true;
-            self.note = Some(format!(
-                "Playback kept being interrupted, so Cadence is playing through the {} at its usual rate.",
-                if cfg!(target_os = "android") { "Android mixer" } else { "system mixer" }
-            ));
-        }
-        // The device may have gone: the list is read afresh.
-        self.listed_seen = None;
-        self.reopen(true);
-    }
-
-    /// Opens the output again and carries on where playback was (`settle`: after a failure, give the
-    /// system a moment first).
-    fn reopen(&mut self, settle: bool) {
-        let playing = self.shared.playing.load(Ordering::Relaxed);
-        self.close_output();
-        if settle {
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        self.reopen_with(playing);
-    }
-
-    /// Opens the output again (on the device it should be on now) and carries on from the same
-    /// place, playing or paused.
-    fn reopen_with(&mut self, play: bool) {
-        self.close_output();
-        match self.play_index {
-            // start_at reopens the device at the song's rate.
-            Some(i) => self.start_at(i, self.position, play),
-            None if !self.exclusive => self.open_output(None),
-            None => {}
-        }
-        // (Only for the output opened just now.)
-        self.auto_move = false;
-        self.hold = false;
-    }
-
-    /// `reopen_with` for a move nobody asked for just now (the chosen device is back, the system
-    /// default changed): the safety rule holds as for any open, and a much louder level waits for
-    /// Play (`open_output`).
-    fn move_by_itself(&mut self, play: bool) {
-        self.auto_move = play;
-        self.reopen_with(play);
-    }
-
-    /// The device to open now: the chosen one, or the system default (also while standing in for
-    /// a chosen one that's missing). `Ok(None)`: the system default, opened the platform's own way
-    /// (Android; or the list couldn't be read, off Windows). `Err`: nothing to open (the chosen
-    /// device is missing: paused, waiting for it; or there's no device at all).
-    fn device_to_open(&mut self) -> Result<Option<DeviceRef>, ()> {
-        if cfg!(target_os = "android") {
-            return Ok(None);
-        }
-        let chosen = if self.stand_in { None } else { self.choice.clone() };
-        let present = match self.present_devices() {
-            Ok(p) => p,
-            Err(e) => {
-                log::warn!("can't list the output devices: {e:#}");
-                if chosen.is_none() && !cfg!(windows) {
-                    return Ok(None);
-                }
-                devices::Present::default()
-            }
-        };
-        match devices::choose(chosen.as_ref(), &present) {
-            devices::Target::Open(d) => {
-                self.missing = None;
-                Ok(Some(d))
-            }
-            devices::Target::Missing(d) => {
-                self.wait_for(d, present.default_name());
-                Err(())
-            }
-            devices::Target::Nothing => {
-                self.error = Some("No audio output: no output device is connected".into());
-                Err(())
-            }
-        }
-    }
-
-    /// The connected devices: as last read while the watcher says nothing changed since (no
-    /// enumeration on every rate switch), else read now. Without a watcher (off Windows, or it
-    /// didn't start) always read now.
-    fn present_devices(&mut self) -> Result<devices::Present> {
-        let seen = self.events.as_ref().map(|e| e.changed.load(Ordering::Acquire));
-        if seen.is_some() && seen == self.listed_seen {
-            return Ok(self.listed.clone());
-        }
-        let present = (self.list_devices)()?;
-        self.listed = present.clone();
-        // (Read before listing: a change during it means reading again next time.)
-        self.listed_seen = seen;
-        Ok(present)
-    }
-
-    /// The chosen device can't be opened: pause and wait for it. Playback carries on by itself if
-    /// it was playing and the device is back soon (`devices::Waiting::resumes`).
-    fn wait_for(&mut self, device: DeviceRef, fallback: Option<String>) {
-        let playing = self.shared.playing.load(Ordering::Relaxed);
-        match &mut self.missing {
-            Some(w) if w.device.id == device.id => {
-                w.fallback = fallback;
-                w.resume |= playing;
-            }
-            _ => {
-                log::warn!("{} isn't connected: paused until it's back", device.name);
-                self.missing = Some(devices::Waiting { device, since: Instant::now(), resume: playing, fallback });
-            }
-        }
-        self.close_output();
-        self.shared.playing.store(false, Ordering::Relaxed);
-        self.dirty = true;
-    }
-
-    /// Playback is about to open `d`. Another device than before: its own sound settings and
-    /// volume come into use (before it opens, so the first sample already has them). Returns
-    /// whether it's another device.
-    fn switched_to(&mut self, d: &DeviceRef) -> bool {
-        if let Some(cur) = self.device.as_mut().filter(|c| c.id == d.id) {
-            if !d.name.trim().is_empty() {
-                cur.name = d.name.clone();
-            }
-            return false;
-        }
-        log::info!("output device: {}", d.name);
-        // (The level where playback leaves was recorded while it was open there: `remember_level`.)
-        let from = self.device.replace(d.clone());
-        // Before the book writes anything for the new device: changes still on their way for the
-        // old one are dropped from here on.
-        self.next_device_gen();
-        let profile = match self.profiles.as_mut() {
-            Some(b) => b.moved(from.as_ref(), d, &self.applied_dsp, self.volume),
-            None => None,
-        };
-        if let Some((dsp, volume)) = profile {
-            self.profile_seq += 1;
-            self.set_volume(volume);
-            // Live where it can be; whatever needs a restart has it as this device opens.
-            self.take_dsp(dsp);
-        }
-        self.book_dirty = true;
-        self.book_sync = true;
-        true
-    }
-
-    /// The book came (`Cmd::SetProfiles`; Cadence just started, and the device may have opened
-    /// before it): that device's own settings, as for a move from nothing, and the book is told
-    /// which device is open (its record is repaired if it says otherwise). The limit is read
-    /// before the book writes anything, and a louder volume from it is lowered before it's applied
-    /// to the stream that's playing, not after.
-    fn profiles_came(&mut self) {
-        let Some(device) = self.device.clone() else { return };
-        let (before, mode) = (self.volume, self.level_mode());
-        let rec = self.recorded(Some(&device.id));
-        let profile = self.profiles.as_mut().and_then(|b| b.moved(None, &device, &self.applied_dsp, self.volume));
-        if let Some((dsp, volume)) = profile {
-            self.profile_seq += 1;
-            let v = self.held(volume, rec, mode, before);
-            self.set_volume(v);
-            self.remember_level();
-            // (Another mode: reopened in it by the restart, through the rule again.)
-            if self.set_dsp(dsp) {
-                self.restart_here(None);
-            }
-            self.book_sync = true;
-        }
-        self.hold_to_limit(rec, mode, before);
-        self.book_dirty = true;
-    }
-
-    /// Devices came or went, or the default changed (Windows tells; elsewhere `Cmd::CheckDevices`).
-    ///
-    /// Known limit, macOS and Linux: nothing tells Cadence that a device came back, so a chosen
-    /// device that's back is only noticed when the Sound page lists the devices (which sends
-    /// `CheckDevices`) or when Play is pressed (`play` reads the list afresh while waiting); playback
-    /// doesn't carry on by itself there. (The system default is opened the system's own way there,
-    /// so the system moves it.)
-    fn devices_changed(&mut self, default_changed: bool) {
-        self.dirty = true;
-        let following = self.choice.is_none() || self.stand_in;
-        if self.missing.is_none() && !self.stand_in && !(default_changed && following) {
-            return;
-        }
-        // Something changed: read afresh.
-        self.listed_seen = None;
-        let Ok(present) = self.present_devices() else { return };
-        if let Some(w) = self.missing.clone() {
-            if present.has(&w.device.id) {
-                // Back: carry on if it was playing and that wasn't long ago; else stay paused
-                // (the next Play opens it).
-                let resume = w.resumes(Instant::now());
-                log::info!("{} is back{}", w.device.name, if resume { "; playing on" } else { "" });
-                self.missing = None;
-                if resume {
-                    self.reopen_with(true);
-                    // Listed but not opening yet (`open_output` waits for it again): still waiting
-                    // as before, to carry on when it really is back.
-                    if let Some(m) = self.missing.as_mut().filter(|m| m.device.id == w.device.id) {
-                        m.since = w.since;
-                        m.resume = w.resume;
-                    }
-                }
-            } else if let Some(m) = self.missing.as_mut() {
-                m.fallback = present.default_name();
-            }
-            return;
-        }
-        if self.stand_in && self.choice.as_ref().is_some_and(|c| present.has(&c.id)) {
-            log::info!("the chosen output device is back; playing there again");
-            self.stand_in = false;
-            let playing = self.shared.playing.load(Ordering::Relaxed);
-            self.move_by_itself(playing);
-            return;
-        }
-        // Following the system default: a new default (another device picked in the system's sound
-        // settings, or plugged in) is played on, as the system mixer would.
-        let new = present.default.as_ref().map(|d| d.id.as_str());
-        if default_changed && following && self.out.is_some() && new.is_some() && new != self.device.as_ref().map(|d| d.id.as_str()) {
-            log::info!("the default output changed; playing there");
-            let playing = self.shared.playing.load(Ordering::Relaxed);
-            self.move_by_itself(playing);
-        }
-    }
-
-    fn set_volume(&mut self, v: f32) {
-        // (A damaged settings file or a bad message can't make it NaN: the volume stays.)
-        if !v.is_finite() {
-            log::warn!("ignored volume {v}");
-            return;
-        }
-        self.volume = v.clamp(0.0, 1.0);
-        self.shared.volume.store(self.volume.to_bits(), Ordering::Relaxed);
-    }
-
-    /// Whether the open device is wrong for a song at `rate` (mode changed, or exclusive at another
-    /// rate). `gapless`: the song follows on from the previous one.
-    fn needs_reopen(&self, rate: u32, gapless: bool) -> bool {
-        if self.plain {
-            return self.out.is_none();
-        }
-        !self.out.as_ref().is_some_and(|o| {
-            // Direct output that fell back to the mixer is tried again when a song starts afresh,
-            // not between songs (that would break gapless playback for nothing).
-            let mode_fits = o.exclusive() == self.exclusive || (gapless && self.exclusive);
-            // Exclusive mode runs the device at each song's rate, and so does Android's mixer (see
-            // `android_direct::open_native`); other mixers resample.
-            let follows = o.exclusive() || cfg!(target_os = "android");
-            let wanted = if self.exclusive { self.device_rate(rate) } else { rate };
-            mode_fits && (!follows || o.rate == wanted)
-        })
-    }
-
-    /// The rate to open the device at in exclusive mode for a song at `rate`.
-    fn device_rate(&self, rate: u32) -> u32 {
-        if self.exclusive_rate > 0 {
-            self.exclusive_rate
-        } else {
-            rate
-        }
-    }
-
-    /// In exclusive mode, gives the device back to Windows after 20 s paused, so other apps can play.
-    fn release_if_idle(&mut self) {
-        if !self.open_now().is_some_and(|o| o.direct) {
-            self.idle_since = None;
-            return;
-        }
-        if self.shared.playing.load(Ordering::Relaxed) {
-            self.idle_since = None;
-        } else if self.idle_since.get_or_insert_with(Instant::now).elapsed()
-            > Duration::from_secs(20)
-        {
-            log::info!("released the device while paused");
-            self.close_output();
-            self.idle_since = None;
-            self.dirty = true;
-        }
-    }
-
-    fn has_room(&self) -> bool {
-        self.out
-            .as_ref()
-            .is_some_and(|o| o.prod.vacant_len() >= 4096 * o.channels)
-    }
-
-    /// Drops everything buffered (seek, new song) and waits for the renderer to confirm (it fades out first).
-    fn flush_output(&mut self) {
-        self.shared.flush.store(true, Ordering::Release);
-        let deadline = Instant::now() + Duration::from_millis(250);
-        // (Tests: the silent output has no renderer to confirm.)
-        #[cfg(test)]
-        let deadline = if self.null_output { Instant::now() } else { deadline };
-        while self.shared.flush.load(Ordering::Acquire) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        // Renderer not running (no device / stopped): nothing can be consuming, so just reset.
-        self.shared.flush.store(false, Ordering::Release);
-        self.shared.consumed.store(0, Ordering::Release);
-        self.pending.clear();
-        self.written = 0;
-        self.boundaries.clear();
-    }
-
-    // ---------- commands ----------
-
-    fn handle(&mut self, cmd: Cmd) {
-        self.dirty = true;
-        // (Playing until now: what was heard, before this command changes anything.)
-        self.note_heard();
-        match cmd {
-            Cmd::Load { mut items, mut index } => {
-                self.new_queue();
-                if self.shuffle && index < items.len() && items.len() > 1 {
-                    // The chosen song first, the rest in a random order (put back in the list's
-                    // order, from that song on, if shuffle is turned off).
-                    let first = items.remove(index);
-                    items.rotate_left(index);
-                    self.set_unshuffled(items.iter().map(|q| q.id.clone()).collect());
-                    shuffle_items(self.shuffle_mode, &mut items, Some(&first));
-                    items.insert(0, first);
-                    index = 0;
-                }
-                self.queue = items;
-                if index < self.queue.len() {
-                    self.start_at(index, 0.0, true);
-                }
-            }
-            Cmd::LoadShuffled(mut items) => {
-                self.new_queue();
-                if items.is_empty() {
-                    return;
-                }
-                if self.shuffle {
-                    self.set_unshuffled(items.iter().map(|q| q.id.clone()).collect());
-                }
-                shuffle_items(self.shuffle_mode, &mut items, None);
-                self.queue = items;
-                self.start_at(0, 0.0, true);
-            }
-            Cmd::PlayAlbums { items, more } => {
-                self.new_queue();
-                if items.is_empty() {
-                    return;
-                }
-                self.albums = more;
-                self.queue = items;
-                self.start_at(0, 0.0, true);
-            }
-            Cmd::Extend { items, auto, queue } => {
-                if queue.is_none_or(|q| q == self.queue_gen) {
-                    self.extend(items, auto);
-                }
-            }
-            Cmd::AlbumsDone { queue } => {
-                // Every album played: the shuffle ends (Autoplay, when it's on, carries on).
-                if queue == self.queue_gen && self.albums {
-                    log::info!("album shuffle: every album has played");
-                    self.albums = false;
-                }
-            }
-            Cmd::StopAt(at) => {
-                // On the playing song or one still to come.
-                self.stop_mark = at.filter(|&i| i < self.queue.len() && self.play_index.is_some_and(|pi| i >= pi));
-            }
-            Cmd::SetShuffleMode(mode) => self.shuffle_mode = mode,
-            Cmd::SetAutoplay(on) => {
-                self.autoplay = on;
-                if !on {
-                    self.clear_autoplay();
-                }
-            }
-            Cmd::ClearAutoplay => {
-                self.clear_autoplay();
-                self.autoplay_held = true;
-            }
-            Cmd::Restore { items, index, position, unshuffled, autoplay_from } => {
-                self.new_queue();
-                self.queue = items;
-                if self.shuffle {
-                    self.set_unshuffled(unshuffled);
-                }
-                if let Some(from) = autoplay_from.filter(|&f| f > index) {
-                    for q in self.queue.iter_mut().skip(from) {
-                        q.auto = true;
-                    }
-                }
-                if let Some(item) = self.queue.get(index) {
-                    // Not right at the very end, or it would simply move on to the next song.
-                    let at = position.clamp(0.0, (item.duration - 2.0).max(0.0));
-                    self.start_at(index, at, false);
-                }
-            }
-            Cmd::Play => self.play(),
-            Cmd::Pause => {
-                self.shared.playing.store(false, Ordering::Relaxed);
-                // Waiting for the chosen device: paused for good, not carrying on when it's back.
-                if let Some(w) = self.missing.as_mut() {
-                    w.resume = false;
-                }
-            }
-            Cmd::Toggle => {
-                if self.shared.playing.load(Ordering::Relaxed) {
-                    self.shared.playing.store(false, Ordering::Relaxed);
-                } else if let Some(w) = self.missing.as_mut().filter(|w| w.resume) {
-                    // Waiting to carry on when the chosen device is back: not any more.
-                    w.resume = false;
-                } else {
-                    self.play();
-                }
-            }
-            Cmd::Next => {
-                if let Some(i) = self.play_index {
-                    match self.manual_next(i) {
-                        Some(n) => self.start_at(n, 0.0, true),
-                        // End of the queue: stop at the start of the last song.
-                        None => self.start_at(i, 0.0, false),
-                    }
-                }
-            }
-            Cmd::Prev => {
-                // Like Apple Music: past the first 3 seconds, "previous" restarts the song.
-                if let Some(i) = self.play_index {
-                    let target = if self.position > 3.0 {
-                        i
-                    } else if i > 0 {
-                        i - 1
-                    } else if self.repeat == Repeat::All {
-                        // Repeat All goes round: before the first song comes the last.
-                        self.queue.len().saturating_sub(1)
-                    } else {
-                        i
-                    };
-                    self.start_at(target, 0.0, true);
-                }
-            }
-            Cmd::Seek(secs) => self.restart_here(Some(secs)),
-            Cmd::SeekBy(delta) => {
-                let target = (self.position + delta).max(0.0);
-                self.restart_here(Some(target));
-            }
-            Cmd::Jump(i) => {
-                if i < self.queue.len() {
-                    self.start_at(i, 0.0, true);
-                }
-            }
-            Cmd::Enqueue { items, next } => {
-                if self.queue.is_empty() || self.play_index.is_none() {
-                    self.new_queue();
-                    self.queue = items;
-                    self.start_at(0, 0.0, true);
-                    return;
-                }
-                let at = if next {
-                    self.play_index.unwrap() + 1
-                } else {
-                    // Before the songs Autoplay added: the listener's own songs come first.
-                    self.auto_start().unwrap_or(self.queue.len())
-                };
-                self.insert_items(at, items);
-            }
-            Cmd::Insert { at, items } => {
-                if self.play_index.is_none() {
-                    return;
-                }
-                self.insert_items(at, items);
-            }
-            Cmd::ClearUpNext => {
-                if let Some(pi) = self.play_index
-                    && self.queue.len() > pi + 1 {
-                        let prepared = self.next_is_prepared(pi);
-                        self.queue.truncate(pi + 1);
-                        self.set_unshuffled(Vec::new());
-                        // Nothing waiting any more: an album shuffle ends here too.
-                        self.albums = false;
-                        self.stop_mark = self.stop_mark.filter(|&m| m <= pi);
-                        if prepared {
-                            // The next song was already on its way to the device.
-                            self.restart_here(None);
-                        }
-                    }
-            }
-            Cmd::Move { from, to } => {
-                let Some(pi) = self.play_index else { return };
-                let n = self.queue.len();
-                if from == to || from <= pi || to <= pi || from >= n || to >= n {
-                    return;
-                }
-                let prepared = self.next_is_prepared(pi);
-                let marked = self.stop_mark == Some(from);
-                let item = self.queue.remove(from);
-                self.shift_indices(from + 1, -1);
-                self.queue.insert(to, item);
-                self.shift_indices(to, 1);
-                if marked {
-                    self.stop_mark = Some(to);
-                }
-                // Moved in among Autoplay's songs, it's one of them; out of them, the listener's.
-                let after = self.queue.get(to + 1).map_or(self.queue[to - 1].auto, |q| q.auto);
-                self.queue[to].auto = after;
-                if prepared && (from == pi + 1 || to == pi + 1) {
-                    self.restart_here(None);
-                }
-            }
-            Cmd::StopAfter(rule) => self.stop = rule,
-            Cmd::Remove(i) => {
-                if i >= self.queue.len() || Some(i) == self.play_index {
-                    return;
-                }
-                if self.stop_mark == Some(i) {
-                    self.stop_mark = None;
-                }
-                self.queue.remove(i);
-                // Already on its way: being decoded, blended in, waiting for the device to switch
-                // rate, or decoded into the buffer already (a short song).
-                let was_prepared = (self.decoding && self.dec_index == i)
-                    || self.crossfade.as_ref().is_some_and(|x| x.index == i)
-                    || self.switch_pending == Some(i)
-                    || self.boundaries.iter().any(|b| b.index == i);
-                self.shift_indices(i + 1, -1);
-                if was_prepared {
-                    // The removed song was already being prepared as "next": redo that part.
-                    self.restart_here(None);
-                }
-            }
-            Cmd::UpdateGains(gains) => {
-                for (id, gain) in gains {
-                    for q in self.queue.iter_mut().filter(|q| q.id == id) {
-                        q.gain = gain;
-                    }
-                }
-            }
-            Cmd::SetVolume(v) => self.user_volume(v),
-            Cmd::SetVolumeFor { volume, device_gen } => {
-                if self.for_this_device(device_gen, "volume") {
-                    self.user_volume(volume);
-                }
-            }
-            Cmd::SetDsp(dsp) => self.user_dsp(dsp),
-            Cmd::SetDspFor { dsp, device_gen } => {
-                if self.for_this_device(device_gen, "sound settings") {
-                    self.user_dsp(dsp);
-                } else {
-                    // The window loads the settings in effect again.
-                    self.profile_seq += 1;
-                }
-            }
-            Cmd::SetDevice(choice) => {
-                let same = choice.as_ref().map(|d| &d.id) == self.choice.as_ref().map(|d| &d.id);
-                if same && !self.stand_in && self.missing.is_none() && self.out.is_some() {
-                    return;
-                }
-                self.choice = choice;
-                self.stand_in = false;
-                // Playing (or waiting to play on) the old one: play on the new one, from here.
-                let playing = self.shared.playing.load(Ordering::Relaxed) || self.missing.take().is_some_and(|w| w.resume);
-                self.missing = None;
-                self.reopen_with(playing);
-            }
-            Cmd::UseDefaultForNow => {
-                if self.missing.take().is_some() {
-                    log::info!("playing on the system default until the chosen device is back");
-                    self.stand_in = true;
-                    self.reopen_with(true);
-                }
-            }
-            Cmd::CheckDevices => self.devices_changed(false),
-            Cmd::SetProfiles(source) => {
-                self.profiles = source;
-                self.profiles_came();
-            }
-            Cmd::SetRepeat(r) => {
-                let before = self.play_index.map(|i| self.auto_next(i));
-                self.repeat = r;
-                // The next song may already be prepared (the last moments of a song, or a
-                // crossfade): if the new mode picks another one, prepare that instead.
-                if let Some(pi) = self.play_index
-                    && before != Some(self.auto_next(pi))
-                    && self.moved_on(pi)
-                {
-                    self.restart_here(None);
-                }
-            }
-            Cmd::SetShuffle(on) => self.set_shuffle(on),
-            Cmd::Replace(pairs) => {
-                for q in self.queue.iter_mut() {
-                    if let Some((_, new)) = pairs.iter().find(|(old, _)| *old == q.id) {
-                        *q = new.clone();
-                    }
-                }
-                if !self.unshuffled.is_empty() {
-                    let mut ids = (*self.unshuffled).clone();
-                    for id in ids.iter_mut() {
-                        if let Some((_, new)) = pairs.iter().find(|(old, _)| old == id) {
-                            *id = new.id.clone();
-                        }
-                    }
-                    self.set_unshuffled(ids);
-                }
-                self.dirty = true;
-            }
-        }
-    }
-
-    /// New sound settings. Returns whether the song must restart for them (Sound Check, the tone or
-    /// the output mode changed); the output is reopened in the new mode by that restart.
-    fn set_dsp(&mut self, dsp: DspSettings) -> bool {
-        let (restart, mode_changed) = self.take_dsp(dsp);
-        if mode_changed {
-            // (`take_dsp` let the output go: restarting the song opens it in the new mode.)
-            // Direct output off: Android gets the USB DAC back now (not a moment later), so
-            // playing through it finds the DAC rather than the speaker.
-            #[cfg(target_os = "android")]
-            if !self.exclusive {
-                usb_dac::give_back(true);
-            }
-            if self.play_index.is_none() && !self.exclusive {
-                self.open_output(None);
-            }
-        }
-        restart
-    }
-
-    /// Takes new sound settings (filters change live); doesn't touch the output. Returns (the song
-    /// must restart, the output mode changed).
-    fn take_dsp(&mut self, dsp: DspSettings) -> (bool, bool) {
-        self.applied_dsp = dsp.clone();
-        let leveling_changed = dsp.leveling != self.leveling || dsp.tone != self.tone_settings;
-        self.tone_settings = dsp.tone;
-        let mode_changed = dsp.exclusive != self.exclusive
-            || (dsp.exclusive && dsp.exclusive_rate != self.exclusive_rate);
-        self.exclusive = dsp.exclusive;
-        self.exclusive_rate = dsp.exclusive_rate;
-        if mode_changed {
-            self.note = None;
-            // Changing the mode tries it again.
-            self.plain = false;
-            self.quick_failures = 0;
-            // The output open is in the other mode now.
-            self.close_output();
-            // A volume on its way for the other mode isn't for this one (Direct output has no
-            // system volume after it).
-            self.next_device_gen();
-        }
-        self.vocals.set_amount(dsp.vocal_cut);
-        self.eq.set_settings(dsp.eq);
-        self.crossfeed.set_settings(dsp.crossfeed);
-        self.crossfade_settings = dsp.crossfade;
-        self.leveling = dsp.leveling;
-        (leveling_changed || mode_changed, mode_changed)
-    }
-
-    fn set_shuffle(&mut self, on: bool) {
-        if on == self.shuffle {
-            return;
-        }
-        self.shuffle = on;
-        self.dirty = true;
-        // Shuffle turned on or off ends an album shuffle (its albums stay as they are queued).
-        self.albums = false;
-        let Some(pi) = self.play_index else {
-            self.set_unshuffled(Vec::new());
-            return;
-        };
-        let marked = self.stop_mark.filter(|&m| m > pi).and_then(|m| self.queue.get(m)).map(|q| q.id.clone());
-        // Autoplay's songs stay where they are, after the listener's own.
-        let tail = self.queue.split_off(self.auto_start().unwrap_or(self.queue.len()));
-        let mut rest = self.queue.split_off(pi + 1);
-        if on {
-            self.set_unshuffled(rest.iter().map(|q| q.id.clone()).collect());
-            shuffle_items(self.shuffle_mode, &mut rest, self.queue.get(pi));
-        } else {
-            // Back in the order they had; songs added since keep their place at the end.
-            let ids: Vec<&str> = rest.iter().map(|q| q.id.as_str()).collect();
-            let order = crate::shuffle::unshuffle_order(&ids, &self.unshuffled);
-            crate::shuffle::apply(&mut rest, &order);
-            self.set_unshuffled(Vec::new());
-        }
-        self.queue.append(&mut rest);
-        self.queue.extend(tail);
-        if let Some(id) = marked {
-            self.stop_mark = self.queue.iter().skip(pi + 1).position(|q| q.id == id).map(|k| k + pi + 1);
-        }
-        // The next song may already be on its way to the device: prepare the new one instead.
-        if self.next_is_prepared(pi) {
-            self.restart_here(None);
-        }
-    }
-
-    /// A new queue replaces the old one: what belonged to the old one goes.
-    fn new_queue(&mut self) {
-        // What was asked for the old queue (its next album, Autoplay's songs) isn't for this one,
-        // and this one may be asked for anew (`upnext`), also when it's the same list again.
-        self.queue_gen += 1;
-        self.set_unshuffled(Vec::new());
-        self.stop_mark = None;
-        self.albums = false;
-        self.ran_dry = false;
-        self.autoplay_held = false;
-    }
-
-    /// Keeps the order shuffle put aside, and shows it to the saved session.
-    fn set_unshuffled(&mut self, ids: Vec<String>) {
-        if ids.is_empty() && self.unshuffled.is_empty() {
-            return;
-        }
-        self.unshuffled = Arc::new(ids);
-        *self.memory.lock() = self.unshuffled.clone();
-    }
-
-    /// Where the songs Autoplay added begin: the run of them at the end of the queue, after the
-    /// playing song.
-    fn auto_start(&self) -> Option<usize> {
-        let pi = self.play_index?;
-        let mut start = self.queue.len();
-        while start > pi + 1 && self.queue[start - 1].auto {
-            start -= 1;
-        }
-        (start < self.queue.len()).then_some(start)
-    }
-
-    fn clear_autoplay(&mut self) {
-        let (Some(pi), Some(start)) = (self.play_index, self.auto_start()) else { return };
-        let prepared = self.next_is_prepared(pi);
-        self.queue.truncate(start);
-        self.stop_mark = self.stop_mark.filter(|&m| m < start);
-        if prepared && start == pi + 1 {
-            self.restart_here(None);
-        }
-    }
-
-    /// What the end of the queue is waiting for, if anything: the next album of an album shuffle
-    /// (the playing song's album is the last one queued), or Autoplay's songs (the last or the
-    /// next-to-last song plays). Never while paused, with a stop set (sleep timer, "stop after
-    /// this song") or repeating one song; Autoplay only without repeat.
-    fn wants_more(&self) -> Option<More> {
-        let pi = self.play_index?;
-        if !self.shared.playing.load(Ordering::Relaxed) || self.stop.is_some() || self.stop_mark.is_some() || self.repeat == Repeat::One {
-            return None;
-        }
-        if self.albums {
-            let album = &self.queue.get(pi)?.album_id;
-            return self.queue.iter().skip(pi + 1).all(|q| &q.album_id == album).then_some(More::Albums);
-        }
-        (self.autoplay && !self.autoplay_held && self.repeat == Repeat::Off && self.queue.len() <= pi + 2).then_some(More::Similar)
-    }
-
-    /// Adds the songs `wants_more` asked for at the end of the queue.
-    fn extend(&mut self, items: Vec<QueueItem>, auto: bool) {
-        if items.is_empty() || self.queue.is_empty() {
-            return;
-        }
-        let at = self.queue.len();
-        let before = self.play_index.map(|pi| self.auto_next(pi));
-        // The song prepared after the playing one is the queue going round (Repeat All).
-        let wrapped = self.play_index.is_some_and(|pi| self.boundaries.iter().skip(1).any(|b| b.index <= pi));
-        self.queue.extend(items.into_iter().map(|mut q| {
-            q.auto = auto;
-            q
-        }));
-        let last = Some(at - 1);
-        if self.finished && self.ran_dry && self.play_index == last {
-            // They came after the queue ran out: play on with them.
-            self.ran_dry = false;
-            self.start_at(at, 0.0, true);
-        } else if !self.finished && !wrapped && !self.decoding && self.switch_pending.is_none() && self.play_index.is_some() && self.dec_index + 1 == at && self.crossfade.is_none() {
-            // The decoder had already reached the end of the queue: it carries on into them.
-            self.finish_track();
-        } else if let Some(pi) = self.play_index
-            && !self.finished
-            && before != Some(self.auto_next(pi))
-            && self.moved_on(pi)
-        {
-            // What was prepared next (the first song again, under Repeat All) isn't next any
-            // more: the new songs come first.
-            self.restart_here(None);
-        }
-        // An album shuffle's albums that have played go (the one before the playing one stays,
-        // for Prev): a long session doesn't grow the queue without end.
-        if !auto && self.albums {
-            self.trim_played_albums();
-        }
-    }
-
-    /// Takes the albums before the previous one out of the front of the queue (album shuffle).
-    fn trim_played_albums(&mut self) {
-        let Some(pi) = self.play_index else { return };
-        let start_of = |q: &[QueueItem], mut i: usize| {
-            while i > 0 && q[i - 1].album_id == q[i].album_id {
-                i -= 1;
-            }
-            i
-        };
-        let playing = start_of(&self.queue, pi.min(self.queue.len().saturating_sub(1)));
-        if playing == 0 {
-            return;
-        }
-        let keep = start_of(&self.queue, playing - 1);
-        // Something prepared from before there (the queue going round): not now.
-        let prepared_before = self.dec_index < keep
-            || self.switch_pending.is_some_and(|i| i < keep)
-            || self.crossfade.as_ref().is_some_and(|x| x.index < keep)
-            || self.boundaries.iter().any(|b| b.index < keep);
-        if keep == 0 || prepared_before {
-            return;
-        }
-        log::info!("album shuffle: {keep} songs of albums already played leave the queue");
-        self.queue.drain(..keep);
-        self.shift_indices(keep, -(keep as isize));
-    }
-
-    /// Whether the song after `pi` is already being decoded or buffered for the device, or waiting
-    /// for it to switch rate (another index: Repeat All goes round to the first song).
-    fn next_is_prepared(&self, pi: usize) -> bool {
-        self.dec_index != pi
-            || self.boundaries.iter().any(|b| b.index != pi)
-            || self.switch_pending.is_some()
-    }
-
-    /// Whether what follows song `pi` was already decided: the decoder finished it (and found the
-    /// next song, or none), or a next song is decoding, blending in or waiting for a rate switch.
-    fn moved_on(&self, pi: usize) -> bool {
-        !self.decoding
-            || self.dec_index != pi
-            || self.boundaries.len() > 1
-            || self.crossfade.is_some()
-            || self.switch_pending.is_some()
-    }
-
-    /// Puts `items` into the queue at `at`, never before the song that's playing.
-    fn insert_items(&mut self, at: usize, items: Vec<QueueItem>) {
-        // Songs the listener added: Autoplay may carry on after them again.
-        self.autoplay_held = false;
-        let pi = self.play_index.unwrap_or(0);
-        let at = at.clamp(pi + 1, self.queue.len());
-        let n = items.len();
-        let prepared = self.next_is_prepared(pi);
-        self.queue.splice(at..at, items);
-        self.shift_indices(at, n as isize);
-        if prepared && at == pi + 1 {
-            // What was about to play next is now second: prepare the new next song instead.
-            self.restart_here(None);
-        }
-    }
-
-    /// Crossing from song `old` into `new`: whether "stop after this song" (on `old`) or the
-    /// sleep timer's rule says to stop here (counting the song down when it doesn't). A rule or
-    /// mark that stops is used up.
-    fn stop_here(&mut self, old: Option<usize>, new: usize) -> bool {
-        if old.is_some() && self.stop_mark == old {
-            self.stop_mark = None;
-            return true;
-        }
-        let stop = self.sleep_rule_stops(old, new);
-        if stop {
-            self.stop = None;
-        }
-        stop
-    }
-
-    fn sleep_rule_stops(&mut self, old: Option<usize>, new: usize) -> bool {
-        match self.stop.clone() {
-            None => false,
-            Some(StopAfter::Songs { left }) => {
-                if left <= 1 {
-                    true
-                } else {
-                    self.stop = Some(StopAfter::Songs { left: left - 1 });
-                    false
-                }
-            }
-            Some(StopAfter::Album) => {
-                let album = |i: usize| self.queue.get(i).map(|q| q.album_id.as_str());
-                old.and_then(album) != album(new)
             }
         }
     }
@@ -2340,12 +1145,79 @@ impl Worker {
         10f32.powf((gain + lift.min(room)) / 20.0)
     }
 
+    fn set_gain_now(&mut self, gain: f32) {
+        self.gain = gain;
+        self.gain_target = gain;
+        self.gain_step_per_sec = 0.0;
+    }
+
+    fn glide_gain_to(&mut self, target: f32) {
+        if (target - self.gain).abs() < 1e-6 {
+            self.set_gain_now(target);
+        } else {
+            self.gain_target = target;
+            self.gain_step_per_sec = (target - self.gain) / 0.025;
+        }
+    }
+
+    fn apply_gain(&mut self, ch: usize, rate: u32) {
+        if self.gain == self.gain_target {
+            if self.gain != 1.0 {
+                let g = self.gain;
+                self.mapped.iter_mut().for_each(|s| *s *= g);
+            }
+            return;
+        }
+        let step = self.gain_step_per_sec / (rate.max(1) as f32);
+        for frame in self.mapped.chunks_exact_mut(ch.max(1)) {
+            if step == 0.0 || (self.gain_target - self.gain).abs() <= step.abs() {
+                self.gain = self.gain_target;
+                self.gain_step_per_sec = 0.0;
+            } else {
+                self.gain += step;
+            }
+            if self.gain != 1.0 {
+                let g = self.gain;
+                frame.iter_mut().for_each(|s| *s *= g);
+            }
+        }
+    }
+
+    /// Applies updated Sound Check and per-song tone live without restarting playback.
+    fn apply_live_leveling(&mut self) {
+        if self.play_index.is_none() || self.dec_index >= self.queue.len() {
+            return;
+        }
+        let gain_db = self.leveling_db(self.dec_index);
+        let (settings, _, room) = self.tone_plan(self.dec_index, gain_db);
+        self.tone_eq.set_settings(settings);
+        self.glide_gain_to(Self::song_gain(gain_db, &self.tone_eq, room));
+        if let Some(xf_idx) = self.crossfade.as_ref().map(|x| x.index).filter(|&i| i < self.queue.len()) {
+            let xg = self.leveling_db(xf_idx);
+            let (xs, _, xroom) = self.tone_plan(xf_idx, xg);
+            if let Some(xf) = self.crossfade.as_mut() {
+                xf.tone.set_settings(xs);
+                xf.gain = Self::song_gain(xg, &xf.tone, xroom);
+            }
+        }
+        for i in 0..self.boundaries.len() {
+            let idx = self.boundaries[i].index;
+            if idx < self.queue.len() {
+                let g = self.leveling_db(idx);
+                let (_, tone_info, _) = self.tone_plan(idx, g);
+                self.boundaries[i].gain_db = g;
+                self.boundaries[i].tone = tone_info;
+            }
+        }
+        self.dirty = true;
+    }
+
     /// Sets the per-song tone for song `index` and its linear gain (`self.gain`).
     fn apply_tone(&mut self, index: usize, gain_db: Option<f32>) -> Option<ToneInfo> {
         let (settings, info, room) = self.tone_plan(index, gain_db);
         // A new song: its tone's level changes at the same sample as its gain, not gliding.
         self.tone_eq.set_settings_now(settings);
-        self.gain = Self::song_gain(gain_db, &self.tone_eq, room);
+        self.set_gain_now(Self::song_gain(gain_db, &self.tone_eq, room));
         info
     }
 
@@ -2444,86 +1316,46 @@ impl Worker {
         }
     }
 
-    fn step(&mut self) -> Step {
-        let Some(out) = self.out.as_mut() else {
-            return Step::Full;
-        };
-        let ch = out.channels;
-        // First, whatever is already converted.
-        if !self.pending.is_empty() {
-            let room = out.prod.vacant_len() / ch * ch;
-            let n = out
-                .prod
-                .push_slice(&self.pending[..room.min(self.pending.len())]);
-            self.pending.drain(..n);
-            if !self.pending.is_empty() {
-                return Step::Full;
-            }
-        }
-        if !self.decoding || out.prod.vacant_len() < 4096 * ch {
-            return Step::Full;
-        }
-        let out_rate = out.rate;
-        let rate = if !self.carry.is_empty() {
-            // The rest of a song that faded in, already mapped, gain-adjusted and toned.
+    fn decode_chunk(&mut self, ch: usize) -> std::result::Result<u32, Step> {
+        if !self.carry.is_empty() {
             self.mapped.clear();
             self.mapped.append(&mut self.carry);
-            self.carry_rate
-        } else {
-            let Some(dec) = self.dec.as_mut() else {
-                return Step::Full;
-            };
-            // A song of a CUE sheet ends where the next one starts, partway into the file.
-            let room = self.queue.get(self.dec_index).and_then(|q| q.cue_frames(dec.rate));
-            if room.is_some_and(|r| self.dec_frames >= r) {
-                return Step::EndOfSong;
-            }
-            match dec.next_chunk() {
-                Ok(Some((samples, rate, src_ch))) => {
-                    let src_ch = src_ch.max(1);
-                    let frames = (samples.len() / src_ch) as u64;
-                    let used = match room {
-                        Some(r) if self.dec_frames + frames > r => r - self.dec_frames,
-                        _ => frames,
-                    };
-                    map_channels(&samples[..used as usize * src_ch], src_ch, ch, &mut self.mapped);
-                    if used < frames {
-                        // The rest belongs to the next song of the sheet.
-                        dec.give_back(used as usize);
-                    }
-                    self.dec_frames += used;
-                    if self.gain != 1.0 {
-                        let g = self.gain;
-                        self.mapped.iter_mut().for_each(|s| *s *= g);
-                    }
-                    // The song's own tone, before it's blended with anything.
-                    self.tone_eq.set_format(ch, rate);
-                    self.tone_eq.process(&mut self.mapped);
-                    rate
-                }
-                Ok(None) => return Step::EndOfSong,
-                Err(e) => {
-                    log::warn!("decode error: {e:#}");
-                    return Step::EndOfSong;
-                }
-            }
+            return Ok(self.carry_rate);
+        }
+        let Some(dec) = self.dec.as_mut() else {
+            return Err(Step::Full);
         };
-        if let Some((done, len)) = self.fade_in {
-            self.fade_in = fade_in_rest(&mut self.mapped, ch, done, len);
+        let room = self.queue.get(self.dec_index).and_then(|q| q.cue_frames(dec.rate));
+        if room.is_some_and(|r| self.dec_frames >= r) {
+            return Err(Step::EndOfSong);
         }
-        self.maybe_start_crossfade(rate, out_rate);
-        if let Some(xf) = self.crossfade.as_mut() {
-            xf.mix_into(&mut self.mapped, ch);
+        match dec.next_chunk() {
+            Ok(Some((samples, rate, src_ch))) => {
+                let src_ch = src_ch.max(1);
+                let frames = (samples.len() / src_ch) as u64;
+                let used = match room {
+                    Some(r) if self.dec_frames + frames > r => r - self.dec_frames,
+                    _ => frames,
+                };
+                map_channels(&samples[..used as usize * src_ch], src_ch, ch, &mut self.mapped);
+                if used < frames {
+                    dec.give_back(used as usize);
+                }
+                self.dec_frames += used;
+                self.apply_gain(ch, rate);
+                self.tone_eq.set_format(ch, rate);
+                self.tone_eq.process(&mut self.mapped);
+                Ok(rate)
+            }
+            Ok(None) => Err(Step::EndOfSong),
+            Err(e) => {
+                log::warn!("decode error: {e:#}");
+                Err(Step::EndOfSong)
+            }
         }
-        self.vocals.process(&mut self.mapped, ch, rate);
-        self.eq.set_format(ch, rate);
-        self.eq.process(&mut self.mapped);
-        self.crossfeed.set_rate(rate);
-        self.crossfeed.process(&mut self.mapped, ch);
-        if self.leveling.mode != loudness::LevelingMode::Off {
-            self.limiter.set_rate(rate);
-            self.limiter.process(&mut self.mapped, ch);
-        }
+    }
+
+    fn push_resampled(&mut self, rate: u32, out_rate: u32, ch: usize) {
         let before = self.pending.len();
         if rate != out_rate {
             let fresh = !self
@@ -2551,6 +1383,45 @@ impl Worker {
             self.pending.extend_from_slice(&self.mapped);
         }
         self.written += ((self.pending.len() - before) / ch) as u64;
+    }
+
+    fn step(&mut self) -> Step {
+        let Some(out) = self.out.as_mut() else {
+            return Step::Full;
+        };
+        let (ch, out_rate) = (out.channels, out.rate);
+        if !self.pending.is_empty() {
+            let room = out.prod.vacant_len() / ch * ch;
+            let n = out.prod.push_slice(&self.pending[..room.min(self.pending.len())]);
+            self.pending.drain(..n);
+            if !self.pending.is_empty() {
+                return Step::Full;
+            }
+        }
+        if !self.decoding || out.prod.vacant_len() < 4096 * ch {
+            return Step::Full;
+        }
+        let rate = match self.decode_chunk(ch) {
+            Ok(r) => r,
+            Err(step) => return step,
+        };
+        if let Some((done, len)) = self.fade_in {
+            self.fade_in = fade_in_rest(&mut self.mapped, ch, done, len);
+        }
+        self.maybe_start_crossfade(rate, out_rate);
+        if let Some(xf) = self.crossfade.as_mut() {
+            xf.mix_into(&mut self.mapped, ch);
+        }
+        self.vocals.process(&mut self.mapped, ch, rate);
+        self.eq.set_format(ch, rate);
+        self.eq.process(&mut self.mapped);
+        self.crossfeed.set_rate(rate);
+        self.crossfeed.process(&mut self.mapped, ch);
+        if self.leveling.mode != loudness::LevelingMode::Off {
+            self.limiter.set_rate(rate);
+            self.limiter.process(&mut self.mapped, ch);
+        }
+        self.push_resampled(rate, out_rate, ch);
         Step::Continue
     }
 
@@ -2648,7 +1519,7 @@ impl Worker {
         if let Some(xf) = self.crossfade.take() {
             self.dec = Some(xf.src);
             self.dec_index = xf.index;
-            self.gain = xf.gain;
+            self.set_gain_now(xf.gain);
             self.dec_frames = xf.frames;
             self.carry = xf.buf;
             self.carry_rate = xf.rate;
@@ -2706,182 +1577,6 @@ impl Worker {
         }
     }
 
-    // ---------- position / status ----------
-
-    fn update_position(&mut self) {
-        let Some(out) = self.out.as_ref() else { return };
-        let consumed = self.shared.consumed.load(Ordering::Acquire);
-        if let Some(pos) = self.boundaries.iter().rposition(|b| b.start <= consumed) {
-            let (index, offset, start) = {
-                let b = &self.boundaries[pos];
-                (b.index, b.offset, b.start)
-            };
-            let old = self.play_index;
-            if self.play_index != Some(index) {
-                self.play_index = Some(index);
-                self.dirty = true;
-            }
-            self.position = offset + (consumed - start) as f64 / out.rate as f64;
-            if pos > 0 {
-                self.boundaries.drain(..pos);
-                // Playback just crossed into the next song (same index when it repeats).
-                if self.stop_here(old, index) {
-                    self.shared.playing.store(false, Ordering::Relaxed);
-                    self.start_at(index, 0.0, false);
-                    return;
-                }
-                self.dirty = true;
-            }
-        }
-        let ended = !self.decoding && self.pending.is_empty() && consumed >= self.written;
-        if ended && self.shared.playing.load(Ordering::Relaxed) && self.play_index.is_some() {
-            self.drained();
-        }
-    }
-
-    /// Everything decoded has been played and nothing more was queued up for the device: switch
-    /// the device's rate for the next song (exclusive mode), or stop at the end of the queue.
-    fn drained(&mut self) {
-        if let Some(n) = self.switch_pending.take() {
-            // The sleep timer's "end of this song / album" and "stop after this song" count here too.
-            let play = !self.stop_here(self.play_index, n);
-            if !play {
-                self.shared.playing.store(false, Ordering::Relaxed);
-            }
-            self.start_at(n, 0.0, play);
-            return;
-        }
-        // Queue finished: stop, ready to play again from the start of the last song. Songs that
-        // were asked for (Autoplay, the next album) and arrive now play on; not after a stop the
-        // listener or the sleep timer set.
-        self.ran_dry = self.wants_more().is_some();
-        self.stop = None;
-        self.stop_mark = None;
-        self.shared.playing.store(false, Ordering::Relaxed);
-        if let Some(i) = self.play_index {
-            self.start_at(i, 0.0, false);
-            self.finished = true;
-        }
-    }
-
-    fn emit(&mut self) {
-        self.dirty = false;
-        self.last_emit = Instant::now();
-        // Peak since the last update; "clipping" stays lit for 3 s so it's noticeable.
-        self.peak = self.shared.take_peak();
-        let underrun = self.shared.underrun.swap(0, Ordering::Relaxed);
-        let clipped = self.shared.clipped.swap(0, Ordering::Relaxed);
-        if underrun > 0 || clipped > 0 {
-            log::warn!(
-                "output glitch at song {:?} {:.2}s: {underrun} frames missing (buffer ran empty), {clipped} samples clipped, decoding={}",
-                self.play_index,
-                self.position,
-                self.decoding
-            );
-        }
-        if self.peak >= CLIP_THRESHOLD {
-            self.last_clip = Some(Instant::now());
-        }
-        let clipping = self
-            .last_clip
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
-        let current = self.boundaries.first();
-        let duration = self
-            .play_index
-            .and_then(|i| self.queue.get(i))
-            .map(|q| q.duration)
-            .unwrap_or(0.0);
-        let eq_on = !self.eq.settings().is_transparent();
-        let resampling = current.is_some_and(|b| b.resampling);
-        let leveling = current.and_then(|b| b.gain_db);
-        let tone = current.and_then(|b| b.tone.clone());
-        let output = self
-            .out
-            .as_ref()
-            .map(|o| {
-                let remixing = current.is_some_and(|b| b.info.channels != o.channels);
-                #[cfg(target_os = "android")]
-                let device_volume_db = matches!(o.backend, output::Backend::Usb(_))
-                    .then(usb_dac::volume_db)
-                    .flatten();
-                #[cfg(not(target_os = "android"))]
-                let device_volume_db = None;
-                let unaltered = !resampling
-                    && !eq_on
-                    && tone.is_none()
-                    && !self.vocals.active()
-                    && !self.crossfeed.enabled()
-                    && !remixing
-                    && leveling.is_none_or(|g| g == 0.0)
-                    && self.volume >= 1.0
-                    && f32::from_bits(self.shared.fade_gain.load(Ordering::Relaxed)) >= 1.0
-                    && device_volume_db.is_none();
-                OutputInfo {
-                    device: o.device.clone(),
-                    sample_rate: o.rate,
-                    channels: o.channels,
-                    mode: if o.exclusive() { "exclusive" } else { "shared" }.into(),
-                    resampling,
-                    eq: eq_on,
-                    eq_headroom: self.eq.auto_headroom_db(),
-                    crossfeed: self.crossfeed.enabled(),
-                    leveling,
-                    tone,
-                    remixing,
-                    unaltered,
-                    // Shared mode always goes through the Windows mixer.
-                    bit_perfect: unaltered && o.exclusive(),
-                    bits: o.bits,
-                    device_volume_db,
-                    note: self.note.clone(),
-                    peak_db: if self.peak > 0.0 {
-                        20.0 * self.peak.log10()
-                    } else {
-                        -120.0
-                    },
-                    clipping,
-                }
-            })
-            .unwrap_or_default();
-        let status = Status {
-            queue: self.queue.iter().map(|q| q.id.clone()).collect(),
-            index: self.play_index,
-            playing: self.shared.playing.load(Ordering::Relaxed),
-            position: self
-                .position
-                .min(if duration > 0.0 { duration } else { f64::MAX }),
-            duration,
-            volume: self.volume,
-            repeat: self.repeat,
-            shuffle: self.shuffle,
-            source: current.map(|b| b.info.clone()),
-            output,
-            // A skipped song is told once, and so is a volume lowered for safety; a lasting
-            // problem (no device) comes first.
-            error: self.error.clone().or_else(|| self.skipped.take()).or_else(|| self.notice.take()),
-            stop_after: self.stop.clone(),
-            stop_mark: self.stop_mark,
-            autoplay_from: self.auto_start(),
-            album_shuffle: self.albums,
-            more: self.wants_more(),
-            device: self.device.as_ref().map(|d| DeviceStatus {
-                id: d.id.clone(),
-                name: devices::display_name(&d.name),
-                chosen: !self.stand_in && self.choice.as_ref().is_some_and(|c| c.id == d.id),
-                profile: self.profile_seq,
-            }),
-            device_missing: self.missing.as_ref().map(|w| DeviceMissing {
-                name: devices::display_name(&w.device.name),
-                fallback: w.fallback.clone(),
-                resume: w.resume,
-            }),
-            devices: self.devices_seq,
-            device_gen: self.device_gen.load(Ordering::Acquire),
-            queue_gen: self.queue_gen,
-        };
-        (self.on_status)(&status);
-        *self.status.lock() = status;
-    }
 }
 
 /// Carries on a crossfade's fade-in (equal-power, as in [`Crossfade::mix_into`]) over `samples`,
@@ -4162,5 +2857,39 @@ mod tests {
         // Another queue (also the same list again) is another number.
         w.handle(Cmd::Load { items: vec![item("a1")], index: 0 });
         assert_eq!(w.queue_gen, queue + 1);
+    }
+
+    #[test]
+    fn toggling_sound_check_or_tone_updates_live_without_restarting_the_song() {
+        let (mut w, mut cons, dir) = real_worker("live-dsp", &["a1"], 20_000);
+        w.queue[0].gain.track = Some(loudness::GainInfo { gain: -6.0, peak: 1.0 });
+        w.start_at(0, 0.0, true);
+        let opens_before = w.opens;
+        // Decode a few frames so we're cleanly mid-song; at 1.0 gain samples match bit-for-bit.
+        let mut got = Vec::new();
+        decode_until(&mut w, &mut cons, &mut got, |w| w.dec_frames >= 2_000);
+        let frames_before = w.dec_frames;
+        assert!(frames_before >= 2_000);
+        assert_eq!(w.gain, 1.0);
+        assert_eq!(frame_of(got[0]), 0);
+        assert_eq!(frame_of(got[200]), 100);
+
+        // Turn Sound Check + Tone Loudness on live: no reopen, no seek/reset of dec_frames.
+        let mut dsp = DspSettings::default();
+        dsp.leveling.mode = loudness::LevelingMode::Track;
+        dsp.tone.loudness = true;
+        w.handle(Cmd::SetDsp(dsp));
+        assert_eq!(w.opens, opens_before);
+        assert_eq!(w.dec_frames, frames_before);
+        assert!(w.gain_target < 0.99, "expected attenuation, got {}", w.gain_target);
+        assert!(w.boundaries[0].gain_db.is_some());
+        assert!(w.boundaries[0].tone.is_some());
+
+        // Decoding a couple thousand frames glides smoothly all the way to the target gain.
+        decode_until(&mut w, &mut cons, &mut got, |w| w.dec_frames >= frames_before + 4_000);
+        assert!((w.gain - w.gain_target).abs() < 1e-6);
+
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

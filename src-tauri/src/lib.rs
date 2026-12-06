@@ -11,6 +11,7 @@ mod changes;
 mod covers;
 pub mod cue;
 mod ctx;
+mod data;
 pub mod audio;
 mod commands;
 pub mod history;
@@ -89,6 +90,57 @@ impl Host for TauriHost {
     }
 }
 
+fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    // Secrets are namespaced by identifier, so a test copy never sees the real token or keys.
+    secrets::init_identifier(&app.config().identifier);
+    let data_dir = app.path().app_data_dir()?;
+    #[cfg(target_os = "android")]
+    secrets::init(&data_dir);
+    let local_dir = app.path().app_local_data_dir().unwrap_or_else(|_| data_dir.clone());
+    // A restore cut short (the app was closed or crashed in the middle) is undone first,
+    // before anything reads the data folder: Cadence never runs on half-restored files.
+    backup::recover_interrupted(&data_dir);
+    let (ctx, status) = hub::open(data_dir, &local_dir, Arc::new(TauriHost(app.handle().clone())));
+    app.manage(ctx.clone());
+    // Whether hearts may be sent to ListenBrainz: the sender checks it before each turn.
+    lbloved::set_sending(ctx.state.settings.lock().listenbrainz_loved);
+
+    let main = app.get_webview_window("main").expect("main window");
+    // Windows' media overlay is tied to the window; macOS and Linux don't need it.
+    #[cfg(windows)]
+    let hwnd = main.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    #[cfg(not(windows))]
+    let hwnd = {
+        let _ = &main;
+        0isize
+    };
+    let handle = app.handle().clone();
+    hub::start_status_hub(ctx.clone(), status, hwnd, move |song| {
+        #[cfg(desktop)]
+        tray::set_tooltip(&handle, song);
+        #[cfg(mobile)]
+        let _ = (&handle, song);
+    });
+
+    // No tray (Linux without AppIndicator, say): Cadence runs without one; closing the
+    // window then quits instead of hiding it where it couldn't be reached.
+    #[cfg(desktop)]
+    if let Err(e) = tray::create(app.handle()) {
+        log::warn!("no tray icon: {e}");
+    }
+    #[cfg(desktop)]
+    hotkeys::set(app.handle(), ctx.state.settings.lock().global_hotkeys);
+    // On a phone the music lives in the shared Music folder; start with it.
+    #[cfg(target_os = "android")]
+    if ctx.state.settings.lock().folders.is_empty() {
+        ctx.state.settings.lock().folders.push("/storage/emulated/0/Music".to_string());
+        ctx.state.save_settings();
+    }
+    hub::start_background(&ctx);
+    phone::commands::start_if_on(&ctx);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
@@ -115,56 +167,7 @@ pub fn run() {
         )
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
-            // Secrets are namespaced by identifier, so a test copy never sees the real token or keys.
-            secrets::init_identifier(&app.config().identifier);
-            let data_dir = app.path().app_data_dir()?;
-            #[cfg(target_os = "android")]
-            secrets::init(&data_dir);
-            let local_dir = app.path().app_local_data_dir().unwrap_or_else(|_| data_dir.clone());
-            // A restore cut short (the app was closed or crashed in the middle) is undone first,
-            // before anything reads the data folder: Cadence never runs on half-restored files.
-            backup::recover_interrupted(&data_dir);
-            let (ctx, status) = hub::open(data_dir, &local_dir, Arc::new(TauriHost(app.handle().clone())));
-            app.manage(ctx.clone());
-            // Whether hearts may be sent to ListenBrainz: the sender checks it before each turn.
-            lbloved::set_sending(ctx.state.settings.lock().listenbrainz_loved);
-
-            let main = app.get_webview_window("main").expect("main window");
-            // Windows' media overlay is tied to the window; macOS and Linux don't need it.
-            #[cfg(windows)]
-            let hwnd = main.hwnd().map(|h| h.0 as isize).unwrap_or(0);
-            #[cfg(not(windows))]
-            let hwnd = {
-                let _ = &main;
-                0isize
-            };
-            let handle = app.handle().clone();
-            hub::start_status_hub(ctx.clone(), status, hwnd, move |song| {
-                #[cfg(desktop)]
-                tray::set_tooltip(&handle, song);
-                #[cfg(mobile)]
-                let _ = (&handle, song);
-            });
-
-            // No tray (Linux without AppIndicator, say): Cadence runs without one; closing the
-            // window then quits instead of hiding it where it couldn't be reached.
-            #[cfg(desktop)]
-            if let Err(e) = tray::create(app.handle()) {
-                log::warn!("no tray icon: {e}");
-            }
-            #[cfg(desktop)]
-            hotkeys::set(app.handle(), ctx.state.settings.lock().global_hotkeys);
-            // On a phone the music lives in the shared Music folder; start with it.
-            #[cfg(target_os = "android")]
-            if ctx.state.settings.lock().folders.is_empty() {
-                ctx.state.settings.lock().folders.push("/storage/emulated/0/Music".to_string());
-                ctx.state.save_settings();
-            }
-            hub::start_background(&ctx);
-            phone::commands::start_if_on(&ctx);
-            Ok(())
-        })
+        .setup(setup_app)
         .on_window_event(|window, event| {
             // Closing the main window keeps the music playing in the tray (unless turned off).
             #[cfg(desktop)]
@@ -243,6 +246,7 @@ pub fn run() {
             commands::health_start,
             commands::health_stop,
             commands::health_remove,
+            commands::delete_skipped_songs,
             commands::attention_state,
             commands::attention_ignore,
             commands::attention_hide,
@@ -252,6 +256,7 @@ pub fn run() {
             commands::covers_save,
             commands::covers_discard,
             commands::set_lyrics_online,
+            commands::set_amll_lyrics_online,
             commands::set_fix_tags_online,
             commands::get_skips,
             commands::artist_images,
@@ -382,6 +387,7 @@ pub fn run() {
             commands::phone_sync_now,
             commands::phone_pause,
             commands::phone_sync_stop,
+            commands::set_phone_auto_sync,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Cadence")

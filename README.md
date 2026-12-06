@@ -39,7 +39,7 @@
 
 ### Sound
 
-- **Lossless playback** of FLAC, ALAC, WAV and AIFF (plus MP3, AAC and Ogg Vorbis), up to 32-bit / 384 kHz, decoded to
+- **Lossless playback** of FLAC, ALAC, WAV and AIFF (plus MP3, AAC, Ogg Vorbis and Opus), up to 32-bit / 384 kHz, decoded to
   32-bit float.
 - **Direct output**: each song reaches the device at its own sample rate, past the system mixer. With processing off,
   playback is bit-perfect and Cadence labels it so.
@@ -286,6 +286,7 @@ It only goes online for these, and sends only what's listed:
 | Service | When | What it sends |
 |---|---|---|
 | [LRCLIB](https://lrclib.net) | A song has no lyrics (on by default; can be turned off). Word-by-word timings come in the same answer when LRCLIB has them (no extra request) | Artist, title, album and length |
+| [AMLL TTML DB](https://github.com/amll-dev/amll-ttml-db) | Word-by-word lyrics (on by default; can be turned off in Settings › Word-by-word lyrics (AMLL)) | Downloads the shared song index from GitHub at most once a week (nothing about your library is sent) and matches locally, then fetches only the `.ttml` file for a song whose lyrics you open |
 | iTunes Search (Apple) | Fill in missing song info (on by default; can be turned off), Fix Song Info, Change Cover | The file name, or the words you search for |
 | [Deezer](https://developers.deezer.com/api) | Fix song info, Change Cover, artist pictures, checking AI music suggestions | Artist and album or song names |
 | [MusicBrainz](https://musicbrainz.org/doc/MusicBrainz_API) | Learning what else your artists are called, so one artist written two ways (米津玄師 / Kenshi Yonezu) is one artist and search finds them by any name: in the background, one name about every second, each name once (names it doesn't know are asked again after a month). On by default; can be turned off (Settings › Learn artist names online) | Artist names from your library, and an app identifier (Cadence, its version and this project's page) |
@@ -301,7 +302,7 @@ computer). While it's on, the computer listens on a local network port and answe
 networks (your home Wi-Fi, USB tethering), and only phones you paired with a one-time 6-digit code; each paired
 phone gets a random token, of which only a fingerprint is kept, in the system's credential store. A paired phone
 can ask for the list of songs you chose to keep on it (names, sizes, where they go) and for those songs' files,
-nothing else. Pairing shows a QR code with the computer's local address and the one-time code; the phone's camera
+and exchange listening history, favorites, ratings, skip marks and playlists with the computer; nothing else. Pairing shows a QR code with the computer's local address and the one-time code; the phone's camera
 opens it in Cadence, which asks before pairing and takes only an address on the phone's own network. Nothing goes
 over the internet.
 
@@ -322,7 +323,7 @@ Cadence stands on the work of many open-source projects. The main ones:
 | Project | What it does in Cadence | License |
 |---|---|---|
 | [Tauri](https://tauri.app) and [Svelte](https://svelte.dev) | The app and its interface | MIT / Apache-2.0 |
-| [Symphonia](https://github.com/pdeljanov/Symphonia) | Decoding FLAC, ALAC, MP3, AAC, Ogg and WAV | MPL-2.0 |
+| [Symphonia](https://github.com/pdeljanov/Symphonia) and [symphonia-opus](https://crates.io/crates/symphonia-opus) | Decoding FLAC, ALAC, MP3, AAC, Ogg, Opus and WAV | MPL-2.0 |
 | [cpal](https://github.com/RustAudio/cpal) and [wasapi](https://github.com/HEnquist/wasapi-rs) | Sound output, and Direct output on Windows | Apache-2.0 / MIT |
 | [lofty](https://github.com/Serial-ATA/lofty-rs) | Reading and writing tags and covers | MIT / Apache-2.0 |
 | [bliss](https://github.com/Polochon-street/bliss-rs) | Sound analysis behind mixes and sound radio | GPL-3.0 |

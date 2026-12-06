@@ -369,7 +369,7 @@
     </section>
   {/if}
 
-  {#if app.aiReady}
+  {#if app.aiMixes.length || app.aiMixesState === "loading" || app.aiReady}
     <Carousel title="Made for you today">
       {#snippet actions()}
         <button class="link" onclick={() => app.loadAiMixes(true)} disabled={app.aiMixesState === "loading"}>{app.aiMixesState === "loading" ? "Making mixes…" : "New mixes"}</button>

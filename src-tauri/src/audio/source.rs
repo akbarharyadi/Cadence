@@ -4,10 +4,23 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::registry::CodecRegistry;
+use symphonia::core::common::Tier;
 use symphonia::core::errors::Error as SymError;
+
+fn codecs() -> &'static CodecRegistry {
+    static REGISTRY: OnceLock<CodecRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut reg = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut reg);
+        reg.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
+        reg
+    })
+}
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
@@ -94,10 +107,10 @@ impl Source {
             .and_then(|p| p.audio())
             .ok_or_else(|| anyhow!("no audio codec parameters"))?
             .clone();
-        let decoder = symphonia::default::get_codecs()
+        let decoder = codecs()
             .make_audio_decoder(&params, &AudioDecoderOptions::default().verify(verify))
             .context("unsupported codec")?;
-        let codec = symphonia::default::get_codecs()
+        let codec = codecs()
             .get_audio_decoder(params.codec)
             .map(|d| d.codec.info.short_name.to_uppercase())
             .unwrap_or_else(|| "AUDIO".into());
@@ -381,5 +394,28 @@ pub(crate) mod tests {
         assert_eq!(at(s.next_chunk().unwrap().unwrap().0), 10_100 + rest_len as i64);
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opus_codec_is_registered_and_decodes_frames() {
+        use symphonia::core::codecs::audio::AudioCodecParameters;
+        use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
+        use symphonia::core::packet::PacketRef;
+        use symphonia::core::units::{Duration, Timestamp};
+
+        assert!(codecs().get_audio_decoder(CODEC_ID_OPUS).is_some());
+        let opus_head: [u8; 19] = [
+            b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd',
+            1, 2, 0x38, 0x01, 0x80, 0xBB, 0x00, 0x00, 0x00, 0x00, 0,
+        ];
+        let mut params = AudioCodecParameters::new();
+        params.for_codec(CODEC_ID_OPUS).with_extra_data(Box::new(opus_head));
+        let mut decoder = codecs()
+            .make_audio_decoder(&params, &AudioDecoderOptions::default())
+            .unwrap();
+        let packet_bytes = [0xFC, 0xFF, 0xFE];
+        let packet = PacketRef::new(0, Timestamp::from(0u32), Duration::from(960u64), &packet_bytes);
+        let decoded = decoder.decode_ref(&packet).unwrap();
+        assert_eq!(decoded.frames(), 960);
     }
 }

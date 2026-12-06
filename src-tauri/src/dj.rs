@@ -162,7 +162,7 @@ pub fn build_facts(tracks: &[TrackIn], traits: &HashMap<String, Traits>, lyrics:
         let credit = all.into_iter().map(|k| intern(&mut f, k)).collect();
         let mut genres = Vec::new();
         for part in genre_parts(t.genre) {
-            let key = fold(part);
+            let key = crate::mixes::genres::key(part);
             // (A genre's index is a u16: past 65,535 different genres, new ones are left out
             // rather than numbered over the first ones.)
             if key.is_empty() || (!genre_of.contains_key(&key) && f.genres.len() >= u16::MAX as usize) {
@@ -649,7 +649,7 @@ pub fn parse_local(request: &str, facts: &Facts) -> Plan {
         let words: Vec<String> = genre_parts(&g.name).flat_map(|x| x.split_whitespace()).map(fold).filter(|w| !w.is_empty()).collect();
         let joined = folded_words.join("");
         let as_words = !words.is_empty() && words.iter().all(|w| folded_words.contains(w));
-        if (as_words || (g.key.len() >= 4 && joined.contains(&g.key))) && !p.genres.iter().any(|x| fold(x) == g.key) {
+        if (as_words || (g.key.len() >= 4 && joined.contains(&g.key))) && !p.genres.iter().any(|x| crate::mixes::genres::key(x) == g.key) {
             p.genres.push(g.name.clone());
             matched_keys.push(g.key.clone());
         }
@@ -992,7 +992,7 @@ pub fn retrieve(facts: &Facts, q: &Query, t: &Taste) -> Retrieved {
     // Scores.
     let target = sound_target(p);
     let wants_sound = target.iter().any(|x| *x != 0.0);
-    let genre_keys: Vec<String> = p.genres.iter().map(|g| fold(g)).filter(|g| !g.is_empty()).collect();
+    let genre_keys: Vec<String> = p.genres.iter().map(|g| crate::mixes::genres::key(g)).filter(|g| !g.is_empty()).collect();
     // The sound of the artists named (not "only"): songs near it score higher.
     let seed_sound: Option<[f32; 4]> = (!q.include.is_empty()).then(|| {
         let v: Vec<[f32; 4]> = facts.songs.iter().filter(|s| s.credit.iter().any(|a| q.include.contains(a))).filter_map(|s| s.traits.as_ref().map(as_vec)).collect();

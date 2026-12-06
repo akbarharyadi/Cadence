@@ -29,6 +29,7 @@
   const droid = android();
   let playOnBluetooth = $state(droid?.getPlayOnBluetooth?.() ?? true);
   let lyricsOnline = $state(true);
+  let amllLyricsOnline = $state(true);
   let fixTags = $state(true);
   let artistNames = $state(true);
   let newReleases = $state(true);
@@ -45,6 +46,7 @@
       closeToTray = s.closeToTray;
       globalHotkeys = s.globalHotkeys;
       lyricsOnline = s.lyricsOnline;
+      amllLyricsOnline = s.amllLyricsOnline ?? true;
       fixTags = s.fixTagsOnline;
       artistNames = s.artistNamesOnline ?? true;
       newReleases = s.newReleasesOnline ?? true;
@@ -455,6 +457,16 @@
         <p class="desc">When a song has no lyrics in the file or a .lrc next to it, look them up on LRCLIB, a free lyrics database. Only the artist, title and album are sent.</p>
       </div>
       <Toggle checked={lyricsOnline} label="Find lyrics online" onchange={(v) => { lyricsOnline = v; api.setLyricsOnline(v); }} />
+    </div>
+  </section>
+
+  <section>
+    <div class="title-row">
+      <div>
+        <h2 class="section-title">Word-by-word lyrics (AMLL)</h2>
+        <p class="desc">Download a weekly index from the community AMLL TTML lyrics database and match your songs on this device. Only the matching song’s lyrics file is fetched when found.</p>
+      </div>
+      <Toggle checked={amllLyricsOnline} label="Word-by-word lyrics (AMLL)" onchange={(v) => { amllLyricsOnline = v; api.setAmllLyricsOnline(v); }} />
     </div>
   </section>
 

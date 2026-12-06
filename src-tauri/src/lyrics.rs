@@ -10,10 +10,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use lofty::prelude::*;
 use serde::{Deserialize, Serialize};
 
+pub mod amll;
+pub mod api;
+pub mod ttml;
+
 /// Don't ask LRCLIB again for a song it didn't have within this many days.
-const RETRY_MISSING_DAYS: u64 = 14;
+pub(crate) const RETRY_MISSING_DAYS: u64 = 14;
 /// Bumped when the lookup gets better, so earlier "not found" answers are checked again.
-const LOOKUP_VERSION: u32 = 4;
+pub(crate) const LOOKUP_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Line {
@@ -505,18 +509,34 @@ impl LrclibResponse {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Cached {
-    lyrics: Option<Lyrics>,
-    checked: u64,
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Cached {
+    pub(crate) lyrics: Option<Lyrics>,
+    pub(crate) checked: u64,
     /// Chosen by the listener (search result, AI or pasted): used even with online lookup off.
     #[serde(default)]
-    picked: bool,
+    pub(crate) picked: bool,
     #[serde(default)]
-    v: u32,
+    pub(crate) v: u32,
     /// The listener marked this song's lyrics as wrong: show none until they pick some.
     #[serde(default)]
-    hidden: bool,
+    pub(crate) hidden: bool,
+    /// Unix seconds when the AMLL index was last checked for this song.
+    #[serde(default)]
+    pub(crate) amll_checked: u64,
+}
+
+pub(crate) fn read_cached(cache_dir: &Path, track_id: &str) -> Option<Cached> {
+    let text = std::fs::read_to_string(cache_dir.join(format!("{track_id}.json"))).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub(crate) fn write_cached(cache_dir: &Path, track_id: &str, entry: &Cached) {
+    let _ = std::fs::create_dir_all(cache_dir);
+    let _ = std::fs::write(
+        cache_dir.join(format!("{track_id}.json")),
+        serde_json::to_vec(entry).unwrap_or_default(),
+    );
 }
 
 fn http() -> Result<reqwest::blocking::Client, String> {
@@ -583,6 +603,7 @@ pub fn pick(cache_dir: &Path, track_id: &str, lyrics: &Lyrics) {
             picked: true,
             v: LOOKUP_VERSION,
             hidden: false,
+            amll_checked: 0,
         })
         .unwrap_or_default(),
     );
@@ -600,6 +621,7 @@ pub fn hide(cache_dir: &Path, track_id: &str) {
             picked: true,
             v: LOOKUP_VERSION,
             hidden: true,
+            amll_checked: 0,
         })
         .unwrap_or_default(),
     );
@@ -1134,6 +1156,7 @@ pub fn online(
             picked: false,
             v: LOOKUP_VERSION,
             hidden: false,
+            amll_checked: 0,
         })
         .unwrap_or_default(),
     );

@@ -6,6 +6,7 @@
   import { phoneName, phoneSync } from "#lib/phoneSync.svelte.js";
   import type { PhoneLink } from "#lib/phone.js";
   import ProgressBar from "../ui/ProgressBar.svelte";
+  import Toggle from "../Toggle.svelte";
 
   let link = $state<PhoneLink | null>(null);
   let address = $state("");
@@ -86,10 +87,18 @@
       </p>
     </div>
 
+    <div class="auto-row">
+      <Toggle
+        checked={!!link.autoSync}
+        label="Sync automatically when charging on Wi-Fi"
+        onchange={(v) => step(() => api.setPhoneAutoSync(v))}
+      />
+    </div>
+
     {#if job}
       <div class="progress" role="status">
         <span class="small">
-          {job.phase === "connecting" ? "Connecting…" : job.phase === "removing" ? "Removing songs no longer chosen…" : `${job.paused ? "Paused" : "Copying"} ${job.done} of ${plural(job.total, "song")}`}
+          {job.phase === "connecting" ? "Connecting…" : job.phase === "removing" ? "Removing songs no longer chosen…" : job.phase === "syncing" ? "Syncing plays, favorites and playlists…" : `${job.paused ? "Paused" : "Copying"} ${job.done} of ${plural(job.total, "song")}`}
           {#if job.bytesTotal}<span class="secondary"> · {size(job.bytesDone)} of {size(job.bytesTotal)}</span>{/if}
         </span>
         <ProgressBar value={job.bytesTotal ? job.bytesDone / job.bytesTotal : 0.06} />
@@ -169,5 +178,8 @@
   }
   .warn {
     color: var(--warn);
+  }
+  .auto-row {
+    margin-top: 12px;
   }
 </style>

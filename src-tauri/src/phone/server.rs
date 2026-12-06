@@ -30,6 +30,7 @@ const PAIR_TRIES: u32 = 5;
 const TOKENS: &str = "phone-sync-tokens";
 const MAX_BUSY: usize = 4;
 const MAX_BODY: u64 = 4096;
+const MAX_DATA: u64 = 16 << 20;
 
 struct Running {
     server: Arc<Server>,
@@ -205,6 +206,14 @@ fn handle(mut req: Request, ctx: &Ctx) {
                 return send_song(req, u.trim_start_matches("/song/"));
             }
         }
+        (Method::Post, "/sync-data") => match phone_of(&req) {
+            Some(phone) => {
+                let mut body = Vec::new();
+                let _ = req.as_reader().take(MAX_DATA).read_to_end(&mut body);
+                sync_data_for(ctx, &phone, &body)
+            }
+            None => text(401, "This phone isn't paired."),
+        },
         _ => text(404, "Not found."),
     };
     let _ = req.respond(r);
@@ -293,6 +302,22 @@ fn manifest_for(ctx: &Ctx, phone: &str) -> Manifest {
     });
     ctx.emit("phone-synced", ());
     m
+}
+
+fn sync_data_for(ctx: &Ctx, phone: &str, body: &[u8]) -> Response<std::io::Cursor<Vec<u8>>> {
+    let Ok(incoming) = serde_json::from_slice::<super::sync_data::SyncPayload>(body) else {
+        return text(400, "Bad sync data.");
+    };
+    let (id_to_key, key_to_id) = super::sync_data::pc_key_maps(ctx);
+    let outgoing = super::sync_data::build_payload(ctx, incoming.since, &id_to_key);
+    super::sync_data::apply_payload(ctx, incoming, &key_to_id);
+    super::change(&ctx.state.data_dir, |c| {
+        if let Some(p) = c.phones.iter_mut().find(|p| p.id == phone) {
+            p.last_seen = now();
+        }
+    });
+    ctx.emit("phone-synced", ());
+    json(&outgoing)
 }
 
 /// "bytes=START-" or "bytes=START-END" within a file of `size` bytes: (start, length).

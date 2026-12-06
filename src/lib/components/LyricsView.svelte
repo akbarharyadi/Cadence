@@ -1,6 +1,26 @@
 <script lang="ts">
-  import { api, formatTime, type LyricLine, type Lyrics, type LyricsHit, type LyricsTranslation, type RubyPart, type TranslateLang } from "#lib/api.js";
+  import { api, formatTime, type Lyrics, type LyricsHit, type LyricsTranslation, type RubyPart, type TranslateLang } from "#lib/api.js";
   import { checkedRuby, rubyPieces } from "#lib/ruby.js";
+  import { createLyricScroller } from "#lib/lyrics/scroll.js";
+  import { computeSingerLabels, singerColor, singerName, tintRgb } from "#lib/lyrics/singers.js";
+  import {
+    activeLineIndex,
+    buildSearchQuery,
+    detectRomanName,
+    detectRubyName,
+    formatCredit,
+    isInstrumentalTitle,
+    isTranslateLang,
+    LANG_NAMES,
+    lineFillProgress,
+    nudgeOffset,
+    pieceProgress,
+    pieces,
+    readLyricOffsets,
+    romanWords,
+    systemLang,
+    wordFillProgress,
+  } from "#lib/lyrics/timing.js";
   import { app } from "#lib/store.svelte.js";
   import { untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
@@ -8,16 +28,13 @@
 
   let { trackId }: { trackId: string } = $props();
 
+  const stored = (key: string) => (typeof localStorage !== "undefined" ? localStorage.getItem(key) : null);
   const track = $derived(app.trackById.get(trackId));
   let lyrics = $state<Lyrics | null>(null);
   let loading = $state(true);
   let box = $state<HTMLDivElement>();
-  let userScrolledAt = 0;
-
-  // `trackId` is read through the current song object, which is replaced on every library update;
-  // a derived only changes when the id really does, so lyrics aren't reloaded (and the view doesn't
-  // jump to the top) when the library is rescanned.
   const songId = $derived(trackId);
+  let panel = $state<"search" | "paste" | "voice" | null>(null);
 
   $effect(() => {
     const id = songId;
@@ -26,106 +43,63 @@
     panel = null;
     api
       .lyrics(id)
-      .then((l) => {
-        if (id === songId) lyrics = l;
-      })
-      // No lyrics (offline, or the lookup failed): the view's empty state, quietly.
+      .then((l) => { if (id === songId) lyrics = l; })
       .catch(() => {})
-      .finally(() => {
-        if (id === songId) loading = false;
-      });
+      .finally(() => { if (id === songId) loading = false; });
   });
 
-  // Pronunciation: the lyrics in Latin letters under each line, for scripts you can't read.
+  // Pronunciation & ruby readings
   const allText = $derived(lyrics ? lyrics.synced.map((l) => l.text).join("\n") + "\n" + (lyrics.plain ?? "") : "");
-  /** What the Latin letters are called for this song's script, or "" if it needs none. */
-  const romanName = $derived(
-    /[\u3040-\u30ff]/.test(allText) ? "Romaji" : /[\uac00-\ud7a3]/.test(allText) ? "Romanization" : /[\u3400-\u9fff]/.test(allText) ? "Pinyin" : "",
-  );
-  let pronounce = $state(typeof localStorage !== "undefined" && localStorage.getItem("cadence-pronounce") === "on");
-  let roman = $state<string[]>([]);
   const plainLines = $derived(lyrics?.plain ? lyrics.plain.split("\n") : []);
+  const shownLines = $derived(lyrics ? (lyrics.synced.length ? lyrics.synced.map((x) => x.text) : plainLines) : []);
+  const romanName = $derived(detectRomanName(allText));
+  const rubyName = $derived(detectRubyName(romanName, allText));
+  let pronounce = $state(stored("cadence-pronounce") === "on");
+  let furigana = $state(stored("cadence-furigana") === "on");
+  const rubyOn = $derived(furigana && !!rubyName);
+  let roman = $state<string[]>([]);
+  let rubyRaw = $state<RubyPart[][] | null>(null);
+  const rubyLines = $derived(rubyOn ? checkedRuby(shownLines, rubyRaw) : []);
+
   $effect(() => {
     const l = lyrics;
     roman = [];
-    if (!pronounce || !romanName || !l) return;
+    rubyRaw = null;
+    if (!l) return;
     const lines = l.synced.length ? l.synced.map((x) => x.text) : (l.plain ?? "").split("\n");
-    api
-      .romanize(lines)
-      .then((r) => {
-        if (lyrics === l) roman = r;
-      })
-      .catch(() => {});
+    if (pronounce && romanName) {
+      api.romanize(lines).then((r) => { if (lyrics === l) roman = r; }).catch(() => {});
+    }
+    if (rubyOn) {
+      api.rubyLyrics(untrack(() => shownLines)).then((r) => { if (lyrics === l) rubyRaw = r; }).catch(() => {});
+    }
   });
   function togglePronounce() {
     pronounce = !pronounce;
     localStorage.setItem("cadence-pronounce", pronounce ? "on" : "off");
   }
-  const stored = (key: string) => (typeof localStorage !== "undefined" ? localStorage.getItem(key) : null);
-  /** The lines as shown (timed ones, or the plain text's), which readings and translations follow. */
-  const shownLines = $derived(lyrics ? (lyrics.synced.length ? lyrics.synced.map((x) => x.text) : plainLines) : []);
-
-  // ---------- readings above the characters (furigana over kanji, pinyin over hanzi) ----------
-
-  const rubyName = $derived(romanName === "Romaji" ? (/[㐀-鿿]/.test(allText) ? "Furigana" : "") : romanName === "Pinyin" ? "Pinyin above" : "");
-  let furigana = $state(stored("cadence-furigana") === "on");
-  const rubyOn = $derived(furigana && !!rubyName);
-  let rubyRaw = $state<RubyPart[][] | null>(null);
-  $effect(() => {
-    const l = lyrics;
-    rubyRaw = null;
-    if (!rubyOn || !l) return;
-    api
-      .rubyLyrics(untrack(() => shownLines))
-      .then((r) => {
-        if (lyrics === l) rubyRaw = r;
-      })
-      .catch(() => {});
-  });
-  /** Per line its pieces with readings, only where they spell the line exactly. */
-  const rubyLines = $derived(rubyOn ? checkedRuby(shownLines, rubyRaw) : []);
   function toggleFurigana() {
     furigana = !furigana;
     localStorage.setItem("cadence-furigana", furigana ? "on" : "off");
   }
 
-  // ---------- translation under each line ----------
-
-  const LANG_NAMES: Record<TranslateLang, string> = { en: "English", id: "Indonesian", ja: "Japanese", ko: "Korean", zh: "Chinese" };
-  const isLang = (s: string | null): s is TranslateLang => !!s && s in LANG_NAMES;
-  /** The window's language, when it's one of those; else English. */
-  function systemLang(): TranslateLang {
-    const n = (typeof navigator !== "undefined" ? navigator.language : "en").toLowerCase();
-    if (n.startsWith("id") || n.startsWith("in")) return "id";
-    for (const c of ["ja", "ko", "zh"] as const) if (n.startsWith(c)) return c;
-    return "en";
-  }
+  // Translation under each line
   let translateOn = $state(stored("cadence-translate") === "on");
   const savedLang = stored("cadence-translate-lang");
-  let translateLang = $state<TranslateLang>(isLang(savedLang) ? savedLang : systemLang());
+  let translateLang = $state<TranslateLang>(isTranslateLang(savedLang) ? savedLang : systemLang());
   let translation = $state<LyricsTranslation | null>(null);
   let translateState = $state<"off" | "translating" | "shown" | "needs-ai" | "same" | "error">("off");
   let translateError = $state("");
   const hasText = $derived(!!lyrics && !lyrics.instrumental && (lyrics.synced.length > 0 || !!lyrics.plain?.trim()));
-  /**
-   * What a translation is for: the song, the language and the lines' text. The lyrics object is
-   * replaced when only timings or singers change (a voice job finishing, "Find singers"): the
-   * same text then keeps the translation shown, with no new request (and no tokens spent again).
-   */
   const translateFor = $derived(translateOn && lyrics && hasText ? `${songId}\u0000${translateLang}\u0000${shownLines.length}\u0000${shownLines.join("\n")}` : "");
-  // Asked only while the toggle is on, for the song on screen; another song (or other lines) cancels it.
+
   $effect(() => {
     const key = translateFor;
     translation = null;
     translateError = "";
-    if (!key) {
-      translateState = "off";
-      return;
-    }
-    const id = untrack(() => songId);
-    const lang = untrack(() => translateLang);
+    if (!key) { translateState = "off"; return; }
+    const [id, lang, count] = [untrack(() => songId), untrack(() => translateLang), untrack(() => shownLines.length)];
     translateState = "translating";
-    const count = untrack(() => shownLines.length);
     let current = true;
     api
       .translateLyrics(id, lang)
@@ -135,20 +109,14 @@
         if (t.from === "needs-ai") translateState = "needs-ai";
         else if (t.from === "same" || t.from === "none") translateState = "same";
         else if (t.lines.length !== count) throw new Error("The translation didn’t line up with the lyrics.");
-        else {
-          translation = t;
-          translateState = "shown";
-        }
+        else { translation = t; translateState = "shown"; }
       })
       .catch((e) => {
         if (!current) return;
         translateState = "error";
         translateError = e instanceof Error ? e.message : String(e);
       });
-    return () => {
-      current = false;
-      api.translateCancel(id)?.catch?.(() => {});
-    };
+    return () => { current = false; api.translateCancel(id)?.catch?.(() => {}); };
   });
   const translatedLines = $derived(translateState === "shown" && translation ? translation.lines.map((x) => (typeof x === "string" ? x : "")) : []);
   function toggleTranslate() {
@@ -156,7 +124,7 @@
     localStorage.setItem("cadence-translate", translateOn ? "on" : "off");
   }
   function setTranslateLang(lang: string) {
-    if (!isLang(lang)) return;
+    if (!isTranslateLang(lang)) return;
     translateLang = lang;
     localStorage.setItem("cadence-translate-lang", lang);
   }
@@ -165,198 +133,49 @@
     app.go({ name: "settings" });
   }
 
-  // Timing nudge for this song (lyrics made for another version can run early or late), kept
-  // per song on this device. Positive: the lyrics come later.
-  /** Following the singer runs on the graphics card on Windows (DirectML), on the processor elsewhere. */
+  // Timing offset, live 30 Hz cursor, and karaoke sweep
   const voiceSpeed =
     typeof navigator !== "undefined" && navigator.userAgent.includes("Windows")
       ? "well under a minute per song with a graphics card, 2–3 minutes without"
       : "about 2–3 minutes per song";
-  const OFFSETS = "cadence-lyric-offsets";
-  const readOffsets = (): Record<string, number> => {
-    try {
-      return JSON.parse(localStorage.getItem(OFFSETS) ?? "{}");
-    } catch {
-      return {};
-    }
-  };
-  let offset = $state(0);
-  /** Lyrics placed on the singing need no nudge of their own: they keep a separate one. */
+  let offsetTick = $state(0);
   const offsetKey = $derived(lyrics?.voice === "on" ? `${songId}:voice` : songId);
-  $effect(() => {
-    offset = readOffsets()[offsetKey] ?? 0;
-  });
-  /** The timing nudge shows when asked for (⋯ → Adjust timing) or while this song has one. */
+  const offset = $derived((void offsetTick, readLyricOffsets()[offsetKey] ?? 0));
   let timingOpen = $state(false);
   const reducedMotion = () => typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   function nudge(by: number) {
-    offset = by === 0 ? 0 : Math.round((offset + by) * 100) / 100;
-    const all = readOffsets();
-    if (offset) all[offsetKey] = offset;
-    else delete all[offsetKey];
-    localStorage.setItem(OFFSETS, JSON.stringify(all));
+    nudgeOffset(offsetKey, offset, by);
+    offsetTick++;
   }
-  /**
-   * Where the song is, as the lyrics see it (30 times a second, for the sweep). The timer runs only
-   * while timed lyrics are on screen, the song is playing and the window is visible; otherwise the
-   * position follows the player's own four updates a second.
-   */
+
   let live = $state(app.position);
-  // The page can be seen (the window not hidden in the tray or minimized; see showing.svelte.ts).
   const visible = $derived(app.showing);
   const playing = $derived(!!app.status?.playing);
   $effect(() => {
-    if (!(lyrics?.synced.length && panel === null && playing && visible)) {
-      live = app.position;
-      return;
-    }
-    live = untrack(() => app.exactPosition()); // untracked: it reads the status, which is replaced four times a second
+    if (!(lyrics?.synced.length && panel === null && playing && visible)) { live = app.position; return; }
+    live = untrack(() => app.exactPosition());
     const timer = setInterval(() => (live = app.exactPosition()), 33);
     return () => clearInterval(timer);
   });
   const pos = $derived(live - offset);
+  const active = $derived(lyrics?.synced ? activeLineIndex(lyrics.synced, pos) : -1);
+  const scroller = createLyricScroller();
+  const syncSize = (el: HTMLElement) => ({ destroy: scroller.observeResize(el, () => untrack(() => active)) });
 
-  /** Index of the line being sung (slightly early, so the eye gets there in time). */
-  const active = $derived.by(() => {
-    const lines = lyrics?.synced ?? [];
-    const t = pos + 0.25;
-    let i = -1;
-    for (let k = 0; k < lines.length && lines[k].time <= t; k++) i = k;
-    return i;
-  });
-
-  // The user is reading ahead: wheel, touch, keyboard, or any other scroll that isn't our own.
-  // Our own scrolls (below) are marked for as long as they can last, so their `scroll` events
-  // aren't taken for the user's.
-  let ownScrollUntil = 0;
-  // Where `scrollend` exists the smooth scroll says itself when it is over (a long one can outlast
-  // any fixed window); elsewhere the window is a guess.
-  const hasScrollEnd = typeof window !== "undefined" && "onscrollend" in window;
-  function onScrollEnd() {
-    ownScrollUntil = Date.now() + 100;
-  }
-  const markUser = () => (userScrolledAt = Date.now());
-  function onScroll() {
-    if (Date.now() > ownScrollUntil) markUser();
-  }
-  function onKey(e: KeyboardEvent) {
-    if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key)) markUser();
-  }
-  function centre(el: HTMLElement | undefined, smooth: boolean) {
-    if (!el) return;
-    ownScrollUntil = Date.now() + (smooth ? (hasScrollEnd ? 5000 : 1200) : 150);
-    el.scrollIntoView({ behavior: smooth ? "smooth" : "instant", block: "center" });
-  }
-
-  // Keep the current line in the middle, unless the user has just scrolled to read ahead.
   $effect(() => {
     const i = active;
-    void roman; // pronunciation lines change the layout: centre again
-    void translatedLines; // so do translations and readings above the lines
-    void rubyLines;
-    if (i < 0 || !box || Date.now() - userScrolledAt < 4000) return;
-    centre(box.querySelectorAll<HTMLElement>(".line")[i], !reducedMotion());
+    void roman; void translatedLines; void rubyLines;
+    scroller.centreActive(box, i, !reducedMotion());
   });
-
-  // The window (or the lyrics' column) changed size: the lines wrap differently, so the current
-  // one goes back to the middle at once.
-  $effect(() => {
-    const el = box;
-    if (!el) return;
-    let last = el.clientWidth + el.clientHeight * 10000;
-    const ro = new ResizeObserver(() => {
-      const now = el.clientWidth + el.clientHeight * 10000;
-      if (now === last) return;
-      last = now;
-      if (Date.now() - userScrolledAt < 4000) return;
-      centre(el.querySelectorAll<HTMLElement>(".line")[untrack(() => active)], false);
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  });
-
-  // ---------- karaoke sweep ----------
-
-  interface Piece {
-    text: string;
-    start: number;
-    end: number;
-  }
-
-  /**
-   * The words of a line with their timing. Word-timed lyrics use their own timings; otherwise the
-   * line's time is shared out by length (per character for text without spaces, like Japanese).
-   * Singers usually carry a line until just before the next one, so the sweep fills that time.
-   * `quick` is how long the line takes sung quickly (a third of a second per Japanese, Chinese or
-   * Korean character, much less per Latin letter); real lines take about 1.8 times that, and slow
-   * ones (a held chorus) up to 5 times. Only a gap longer than even that means an instrumental
-   * break follows, and the sweep then takes the usual singing time.
-   */
-  function pieces(line: LyricLine, next: LyricLine | undefined): Piece[] {
-    if (line.words?.length) {
-      return line.words.map((w, i) => ({
-        text: w.text,
-        start: w.time,
-        end: w.end ?? line.words![i + 1]?.time ?? Math.min(next?.time ?? w.time + 1, w.time + 1.5),
-      }));
-    }
-    const parts = /\s/.test(line.text) ? splitAfterSpace(line.text) : [...line.text];
-    const chars = parts.reduce((n, p) => n + p.trim().length, 0) || 1;
-    const cjk = (line.text.match(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a3]/g) ?? []).length;
-    const quick = Math.max(1.2, cjk * 0.33 + (chars - cjk) * 0.07);
-    const gap = next ? next.time - line.time : Infinity;
-    const span = Math.max(0.3, gap <= quick * 5 + 1 ? gap - 0.25 : quick * 1.8);
-    let t = line.time;
-    return parts.map((p) => {
-      const d = (span * Math.max(p.trim().length, 0.5)) / chars;
-      const piece = { text: p, start: t, end: t + d };
-      t += d;
-      return piece;
-    });
-  }
 
   const sweep = $derived(active >= 0 && lyrics ? pieces(lyrics.synced[active], lyrics.synced[active + 1]) : []);
-  /** The sung line's pieces with their readings above (worked out once per line, not per tick). */
   const sweepRuby = $derived(rubyPieces(sweep, active >= 0 ? rubyLines[active] : undefined));
-  const progress = (p: Piece) => Math.min(1, Math.max(0, (pos + 0.1 - p.start) / (p.end - p.start)));
+  const progress = (p: import("#lib/lyrics/timing.js").Piece) => pieceProgress(p, pos);
+  const lineFill = $derived(lineFillProgress(sweep, pos));
+  const wordFill = (w: { from: number; to: number }) => wordFillProgress(w, lineFill);
 
-  /** How much of the sung line has been swept (0 to 1), weighted by each piece's length. */
-  const lineFill = $derived.by(() => {
-    let total = 0;
-    let done = 0;
-    for (const p of sweep) {
-      const n = p.text.trim().length || 0.5;
-      total += n;
-      done += n * progress(p);
-    }
-    return total ? done / total : 0;
-  });
-
-  /** Splits after every whitespace character ("a b" -> "a ", "b"); no lookbehind, which older WebKit can't parse. */
-  function splitAfterSpace(text: string): string[] {
-    return text.match(/[^\s]*\s|[^\s]+$/g) ?? [text];
-  }
-
-  /** The pronunciation line in words, each with its share of the line, to sweep along with it. */
-  function romanWords(text: string) {
-    const words = splitAfterSpace(text);
-    const total = words.reduce((n, w) => n + w.trim().length, 0) || 1;
-    let at = 0;
-    return words.map((w) => {
-      const from = at / total;
-      at += w.trim().length;
-      return { text: w, from, to: at / total };
-    });
-  }
-  const wordFill = (w: { from: number; to: number }) =>
-    Math.min(1, Math.max(0, (lineFill - w.from) / Math.max(w.to - w.from, 0.001))) * 100;
-
-  // ---------- find / fix lyrics ----------
-
-  let panel = $state<"search" | "paste" | "voice" | null>(null);
-  // What's searched for, prefilled from the song's tags (editable: tags can be wrong).
+  // Search / paste panels
   let query = $state({ title: "", artist: "", album: "" });
-  // The song the search fields and results are for (they're filled again for another song).
   let searchedFor = "";
   let hits = $state<LyricsHit[] | null>(null);
   let busy = $state<"" | "search" | "ai" | "use">("");
@@ -369,17 +188,10 @@
     if (searchedFor !== trackId && track) {
       searchedFor = trackId;
       hits = null;
-      const title = track.title.split(/[(\[（【]/)[0].trim();
-      const latin = title.replace(/[^\x00-\x7F]/g, "").trim();
-      query = {
-        title: latin.replace(/[^A-Za-z0-9]/g, "").length >= 2 ? latin : title,
-        artist: track.artist ?? "",
-        album: track.album ?? "",
-      };
+      query = buildSearchQuery(track);
     }
     if (!hits) runSearch();
   }
-
   async function runSearch() {
     const { title, artist, album } = query;
     if (!title.trim() && !artist.trim()) return;
@@ -391,172 +203,80 @@
       if (id === trackId) hits = found;
     } catch (e) {
       if (id === trackId) error = String(e);
-    } finally {
-      busy = "";
-    }
+    } finally { busy = ""; }
   }
-
   async function choose(h: LyricsHit) {
     busy = "use";
-    try {
-      lyrics = await api.useLyrics(trackId, h.id);
-      panel = null;
-    } catch (e) {
-      error = String(e);
-    } finally {
-      busy = "";
-    }
+    try { lyrics = await api.useLyrics(trackId, h.id); panel = null; }
+    catch (e) { error = String(e); }
+    finally { busy = ""; }
   }
-
   async function findWithAi() {
     busy = "ai";
     error = "";
-    try {
-      lyrics = await api.aiFindLyrics(trackId);
-      panel = null;
-    } catch (e) {
-      error = String(e);
-    } finally {
-      busy = "";
-    }
+    try { lyrics = await api.aiFindLyrics(trackId); panel = null; }
+    catch (e) { error = String(e); }
+    finally { busy = ""; }
   }
-
   async function hideLyrics() {
     await api.hideLyrics(trackId);
     lyrics = { source: "", synced: [], plain: "", instrumental: false, lookup: "hidden" };
   }
-
   async function savePasted() {
-    try {
-      lyrics = await api.pasteLyrics(trackId, pasted);
-      panel = null;
-      pasted = "";
-    } catch (e) {
-      error = String(e);
-    }
+    try { lyrics = await api.pasteLyrics(trackId, pasted); panel = null; pasted = ""; }
+    catch (e) { error = String(e); }
   }
 
-  // ---------- follow the singer ----------
-
-  /** Lyrics that can be placed on the singing (timed or not). */
+  // Follow the singer (voice alignment)
   const placeable = $derived(!!lyrics && !lyrics.instrumental && (lyrics.synced.length > 0 || !!lyrics.plain?.trim()));
-  /** Songs this view has asked Cadence to listen to (once each, even if it failed). */
   const asked = new SvelteSet<string>();
   let voiceError = $state("");
-  /** Following failed because most lines aren't in the singing (voice/mod.rs: "Couldn’t find these
-   *  lyrics in the singing"): other lyrics are the fix, not another try. */
   const lyricsMismatch = $derived(voiceError.includes("find these lyrics"));
   const listening = $derived(app.voice?.job?.trackId === songId ? app.voice.job : null);
   const waiting = $derived(asked.has(songId) && !listening && !lyrics?.voice && !voiceError && !!app.voice?.job);
 
   function follow() {
-    if (!app.voice?.installed) {
-      panel = "voice";
-      return;
-    }
+    if (!app.voice?.installed) { panel = "voice"; return; }
     voiceError = "";
     asked.add(songId);
     api.voiceFollow(songId);
   }
-
-  // Automatically, once the models are there: every song whose lyrics are opened.
+  let lastVoiceDone: typeof app.voiceDone = null;
   $effect(() => {
     const id = songId;
-    // Lyrics that came timed word by word (LRCLIB, enhanced LRC) follow the singing already.
     const sourceWords = !!lyrics?.synced.some((l) => l.words?.length);
-    if (!placeable || lyrics?.voice || sourceWords || !app.voice?.installed || !app.voice.auto || untrack(() => asked.has(id))) return;
-    asked.add(id);
-    voiceError = "";
-    api.voiceFollow(id).catch(() => {});
-  });
-
-  // Done listening to this song: show the placed lyrics (or why not).
-  $effect(() => {
-    const done = app.voiceDone;
-    if (!done || done.trackId !== songId) return;
-    if (done.error) {
-      if (asked.has(songId)) voiceError = done.error;
-      return;
+    if (placeable && !lyrics?.voice && !sourceWords && app.voice?.installed && app.voice.auto && !untrack(() => asked.has(id))) {
+      asked.add(id);
+      voiceError = "";
+      api.voiceFollow(id).catch(() => {});
     }
-    const id = songId;
-    api
-      .lyrics(id)
-      .then((l) => {
-        if (id === songId) lyrics = l;
-      })
-      .catch(() => {});
-  });
-
-  // The models just finished downloading from this view's panel: start on this song.
-  $effect(() => {
     if (panel === "voice" && app.voice?.installed && !app.voice.installing) {
       panel = null;
       follow();
     }
+    const done = app.voiceDone;
+    if (!done || done === lastVoiceDone || done.trackId !== id) return;
+    lastVoiceDone = done;
+    if (done.error) { if (asked.has(id)) voiceError = done.error; return; }
+    api.lyrics(id).then((l) => { if (id === songId) lyrics = l; }).catch(() => {});
   });
-
   async function toggleVoice() {
     if (!lyrics?.voice) return;
     const id = songId;
     const l = await api.voiceUse(id, lyrics.voice !== "on");
     if (id === songId) lyrics = l;
   }
-
   async function downloadVoice() {
     await api.voiceInstall();
     app.voice = await api.voiceStatus();
   }
 
-  // ---------- singers ----------
-
-  /** Each singer's colour (r, g, b): the first stays white; lines sung together are lavender. */
-  const SINGER_COLORS = ["255, 255, 255", "255, 158, 207", "130, 210, 255", "255, 210, 120", "165, 235, 165", "255, 170, 140", "200, 170, 255"];
-  const TOGETHER = "205, 185, 255";
-  let showSingers = $state(typeof localStorage === "undefined" || localStorage.getItem("cadence-singers") !== "off");
+  // Singers & menu
+  let showSingers = $state(stored("cadence-singers") !== "off");
   const hasSingers = $derived(!!lyrics?.singers?.length && !!lyrics.synced.some((l) => l.singers?.length));
   const singersOn = $derived(showSingers && hasSingers);
-  function singerName(i: number) {
-    const name = lyrics?.singers?.[i];
-    if (name) return name;
-    if (lyrics?.singersFrom === "voice") return i === 0 ? "Lower voice" : "Higher voice";
-    return `Singer ${i + 1}`;
-  }
-  function singerColor(line: LyricLine) {
-    const s = line.singers ?? [];
-    if (!singersOn || !s.length) return SINGER_COLORS[0];
-    return s.length > 1 ? TOGETHER : SINGER_COLORS[s[0] % SINGER_COLORS.length];
-  }
-  /**
-   * Lines not being sung keep (almost) the usual white, so they stay readable on any cover's
-   * colours: only a quarter of the singer's colour. The full colour is for the name and the line
-   * being sung.
-   */
-  function tint(rgb: string) {
-    return rgb
-      .split(",")
-      .map((c) => Math.round(255 * 0.75 + +c * 0.25))
-      .join(", ");
-  }
-  /** The name to show above a line: only where the singer changes. */
-  const singerLabels = $derived.by(() => {
-    const out: string[] = [];
-    let last = "";
-    for (const line of lyrics?.synced ?? []) {
-      const s = line.singers ?? [];
-      const key = s.join(",");
-      if (!singersOn || !line.text || !s.length || key === last) {
-        out.push("");
-        if (line.text && s.length) last = key;
-        continue;
-      }
-      last = key;
-      const all = s.length > 1 && s.length === (lyrics?.singers?.length ?? 0);
-      const named = s.every((k) => !!lyrics?.singers?.[k]);
-      // Everyone together: "Both" / "Everyone" unless their names are short enough to read.
-      out.push(all && (!named || s.length > 2) ? (s.length > 2 ? "Everyone" : "Both") : s.map(singerName).join(" & "));
-    }
-    return out;
-  });
+  const lineColor = (line: import("#lib/api.js").LyricLine) => singerColor(line, singersOn);
+  const singerLabels = $derived(computeSingerLabels(lyrics, singersOn));
   function toggleSingers() {
     showSingers = !showSingers;
     localStorage.setItem("cadence-singers", showSingers ? "on" : "off");
@@ -573,65 +293,35 @@
       lyrics = l;
       showSingers = true;
       localStorage.setItem("cadence-singers", "on");
-      if (l.singers?.length) app.showToast(`Singers: ${l.singers.map((_, i) => singerName(i)).join(", ")}`);
+      if (l.singers?.length) app.showToast(`Singers: ${l.singers.map((_, i) => singerName(l, i)).join(", ")}`);
       else if (app.voice?.job) app.showToast("Listening to the voices; the singers show when that’s done.");
-      else
-        app.showToast(
-          app.aiReady
-            ? "No second credited singer was found for this song."
-            : "Cadence tells singers apart only in songs credited to several singers.",
-        );
-    } catch (e) {
-      app.showToast(String(e));
-    } finally {
-      findingSingers = false;
-    }
+      else app.showToast(app.aiReady ? "No second credited singer was found for this song." : "Cadence tells singers apart only in songs credited to several singers.");
+    } catch (e) { app.showToast(String(e)); }
+    finally { findingSingers = false; }
   }
 
   function moreMenu(e: MouseEvent) {
     const timed = !!lyrics?.synced.length;
     const canFind = timed && lyrics?.singersFrom !== "lyrics" && (app.aiReady || !!app.voice?.installed);
-    // Following the singer: start it, or switch between the placed words and the lyrics' own timing.
-    const followItem =
-      !app.voice?.supported || !placeable || listening || waiting
-        ? []
-        : lyrics?.voice
-          ? [
-              lyrics.voice === "on"
-                ? { label: "Use the Lyrics’ Own Timing", icon: "lyrics", action: toggleVoice }
-                : { label: "Follow the Singer Again", icon: "lyrics", action: toggleVoice },
-            ]
-          : [{ label: "Follow the Singer", icon: "lyrics", action: follow }];
+    const followItem = !app.voice?.supported || !placeable || listening || waiting ? []
+      : lyrics?.voice ? [{ label: lyrics.voice === "on" ? "Use the Lyrics’ Own Timing" : "Follow the Singer Again", icon: "lyrics", action: toggleVoice }]
+      : [{ label: "Follow the Singer", icon: "lyrics", action: follow }];
     app.openMenu(e, [
       ...followItem,
       ...(timed ? [{ label: "Adjust Timing…", icon: "clock", action: () => (timingOpen = true) }] : []),
       ...(hasSingers ? [{ label: showSingers ? "Hide singers" : "Show singers", icon: "artist", action: toggleSingers }] : []),
-      ...(canFind
-        ? [{ label: findingSingers ? "Finding who sings…" : app.aiReady ? "Who sings? (AI)" : "Tell the singers apart", icon: "sparkle", action: findSingers }]
-        : []),
+      ...(canFind ? [{ label: findingSingers ? "Finding who sings…" : app.aiReady ? "Who sings? (AI)" : "Tell the singers apart", icon: "sparkle", action: findSingers }] : []),
       { label: timed ? "Search for other lyrics" : "Find timed lyrics", icon: "search", action: openSearch },
       { label: "Paste lyrics", icon: "edit", action: () => (panel = "paste") },
       { label: "Hide these lyrics", icon: "close", action: hideLyrics },
     ]);
   }
 
-  /** An instrumental version: any lyrics are the sung version's, for singing along. */
-  const instrumentalTrack = $derived(/\b(instrumental|inst\.?|off[ -]?vocal|karaoke)\b/i.test(track?.title ?? ""));
+  const instrumentalTrack = $derived(isInstrumentalTitle(track?.title ?? ""));
   const vocals = $derived(1 - (app.dsp?.vocalCut ?? 0));
-  /** Sing along: the singer turned down (the level can be fine-tuned while it's on). */
   const singing = $derived((app.dsp?.vocalCut ?? 0) > 0);
   const toggleSinging = () => app.updateDsp((d) => (d.vocalCut = singing ? 0 : 0.85));
-  /** Where the lyrics come from, in words, under the last line. */
-  const creditLabel: Record<string, string> = {
-    embedded: "Lyrics from the song’s file",
-    file: "Lyrics from a .lrc file",
-    lrclib: "Lyrics from LRCLIB",
-    pasted: "Lyrics you pasted",
-    ai: "Lyrics found by the AI DJ",
-  };
-  const credit = $derived(
-    [instrumentalTrack ? "An instrumental: the sung version’s lyrics, to sing along" : "", creditLabel[lyrics?.source ?? ""] ?? ""].filter(Boolean).join(" · "),
-  );
+  const credit = $derived(formatCredit(lyrics?.source, instrumentalTrack));
 </script>
 
 <!-- A line's pieces with their readings above (furigana, pinyin). -->
@@ -721,7 +411,7 @@
       {/if}
     </div>
   {:else}
-    <div class="lyrics" class:furi={rubyOn} role="presentation" bind:this={box} onwheel={markUser} ontouchmove={markUser} onkeydown={onKey} onscroll={onScroll} onscrollend={hasScrollEnd ? onScrollEnd : undefined}>
+    <div class="lyrics" class:furi={rubyOn} role="presentation" bind:this={box} use:syncSize onwheel={scroller.markUser} ontouchmove={scroller.markUser} onkeydown={scroller.onKey} onscroll={scroller.onScroll} onscrollend={scroller.hasScrollEnd ? scroller.onScrollEnd : undefined}>
       {#if loading}
         <p class="status">Looking for lyrics…</p>
       {:else if lyrics?.instrumental}
@@ -729,7 +419,7 @@
       {:else if lyrics?.synced.length}
         <div class="pad"></div>
         {#each lyrics.synced as line, i}
-          <button class="line" class:active={i === active} class:past={i < active} class:gap={!line.text} style="--c: {singerColor(line)}; --ct: {tint(singerColor(line))}" onclick={() => app.seek(Math.max(0, line.time + offset))}>
+          <button class="line" class:active={i === active} class:past={i < active} class:gap={!line.text} style="--c: {lineColor(line)}; --ct: {tintRgb(lineColor(line))}" onclick={() => app.seek(Math.max(0, line.time + offset))}>
             {#if singerLabels[i]}<span class="who"><i></i>{singerLabels[i]}</span>{/if}
             {#if i === active && line.text}
               {#each sweepRuby as p}<span class="w" style="--p: {progress(p) * 100}%">{@render withRuby(p.parts)}</span>{/each}

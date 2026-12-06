@@ -1,14 +1,21 @@
 <script lang="ts">
   // Every skipped song in one place: the ones you chose (with "Stop skipping") and, when that
   // switch is on, the instrumental versions. Searchable, so it stays usable with hundreds.
-  import { artUrl, type Track } from "#lib/api.js";
-  import { app, isInstrumental } from "#lib/store.svelte.js";
+  import { api, artUrl, type Track } from "#lib/api.js";
+  import { android, app, isInstrumental } from "#lib/store.svelte.js";
   import Icon from "./Icon.svelte";
   import Modal from "./Modal.svelte";
   import Segmented from "./Segmented.svelte";
 
+  const isAndroid = android();
+  const isMac = !isAndroid && /Mac/i.test(navigator.userAgent);
+  const bin = isMac ? "Trash" : "Recycle Bin";
+  const canUndo = !isAndroid && !isMac;
+
   const fold = (s: string) => s.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
   const byTitle = (a: Track, b: Track) => a.title.localeCompare(b.title);
+  const formatSize = (bytes: number) =>
+    bytes <= 0 ? "0 MB" : bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(2)} GB` : `${Math.max(0.1, bytes / 1024 ** 2).toFixed(1)} MB`;
 
   const chosen = $derived(app.skipped.map((id) => app.trackById.get(id)).filter((t): t is Track => !!t).sort(byTitle));
   const instrumental = $derived(
@@ -17,7 +24,12 @@
 
   let tab = $state<"chosen" | "instrumental">("chosen");
   let query = $state("");
+  let confirming = $state<Track[] | null>(null);
+  let busy = $state(false);
+
   const list = $derived(tab === "chosen" ? chosen : instrumental);
+  const removable = $derived(list.filter((t) => !t.cue));
+  const totalBytes = $derived(removable.reduce((s, t) => s + t.size, 0));
   const shown = $derived.by(() => {
     const q = fold(query.trim());
     return q ? list.filter((t) => fold(`${t.title} ${t.artist} ${t.album}`).includes(q)) : list;
@@ -25,6 +37,34 @@
 
   async function unskipAll() {
     await app.setSkipped(chosen, false);
+  }
+
+  async function confirmDelete() {
+    const targets = confirming;
+    if (!targets?.length || busy) return;
+    confirming = null;
+    busy = true;
+    try {
+      const r = await api.deleteSkippedSongs(targets.map((t) => t.id));
+      const skips = await api.skips().catch(() => null);
+      if (skips) {
+        app.skipped = skips.ids;
+        app.skipInstrumentals = skips.instrumentals;
+      } else if (r.deleted > 0 && !r.skipped.length) {
+        const gone = new Set(targets.map((t) => t.id));
+        app.skipped = app.skipped.filter((id) => !gone.has(id));
+      }
+      const left = r.skipped.length ? `; ${r.skipped.length} left alone (${r.skipped[0]}${r.skipped.length > 1 ? ", …" : ""})` : "";
+      app.showToast(
+        `${r.recycled ? "Moved" : "Deleted"} ${r.deleted} ${r.deleted === 1 ? "song" : "songs"}${r.recycled ? ` to the ${bin}` : ""}, ${formatSize(r.freed)} freed${left}`,
+        app.undoAction(r.change),
+        8000,
+      );
+    } catch (e) {
+      app.showToast(String(e));
+    } finally {
+      busy = false;
+    }
   }
 
   const close = () => (app.skippedOpen = false);
@@ -68,8 +108,17 @@
           </span>
         </button>
         {#if tab === "chosen"}
-          <button class="pill ghost small" onclick={() => app.setSkipped([t], false)}>Stop skipping</button>
+          <button class="pill ghost small" disabled={busy} onclick={() => app.setSkipped([t], false)}>Stop skipping</button>
         {/if}
+        <button
+          class="pill ghost icon-btn danger"
+          disabled={busy || !!t.cue}
+          aria-label={isAndroid ? `Delete ${t.title}` : `Move ${t.title} to the ${bin}`}
+          title={t.cue ? "Part of a single-file album" : isAndroid ? "Delete song" : `Move to ${bin}`}
+          onclick={() => (confirming = [t])}
+        >
+          <Icon name="trash" size={15} />
+        </button>
       </li>
     {:else}
       <li class="empty">
@@ -81,12 +130,50 @@
   </ul>
 
   {#snippet footer()}
-    {#if tab === "chosen" && chosen.length > 1}
-      <button class="link left" onclick={unskipAll}>Stop skipping all {chosen.length}</button>
-    {:else}<span class="left"></span>{/if}
+    <div class="foot-left">
+      {#if tab === "chosen" && chosen.length > 1}
+        <button class="link" disabled={busy} onclick={unskipAll}>Stop skipping all {chosen.length}</button>
+      {/if}
+      {#if removable.length > 0}
+        <button class="link danger" disabled={busy} onclick={() => (confirming = removable)}>
+          {isAndroid ? `Delete all ${removable.length}` : `Move all ${removable.length} to ${bin}`} ({formatSize(totalBytes)})
+        </button>
+      {/if}
+    </div>
     <button class="pill" onclick={close}>Done</button>
   {/snippet}
 </Modal>
+
+{#if confirming}
+  {@const n = confirming.length}
+  {@const bytes = confirming.reduce((s, t) => s + t.size, 0)}
+  <Modal
+    title={isAndroid ? `Delete ${n === 1 ? "song" : `${n} songs`}?` : `Move ${n === 1 ? "song" : `${n} songs`} to the ${bin}?`}
+    onclose={() => (confirming = null)}
+    width="440px"
+  >
+    <p class="confirm-body">
+      {#if n === 1}
+        “{confirming[0].title}” by {confirming[0].artist} ({formatSize(bytes)}).
+      {:else}
+        {n} skipped songs ({formatSize(bytes)}).
+      {/if}
+      {#if canUndo}
+        They’ll go to the {bin} and you can undo this.
+      {:else if isMac}
+        They’ll go to the {bin}. You can put them back from there, not from Cadence.
+      {:else}
+        This deletes the files from your phone for good and can’t be undone.
+      {/if}
+    </p>
+    {#snippet footer()}
+      <button class="pill ghost" onclick={() => (confirming = null)}>Cancel</button>
+      <button class="pill danger-fill" disabled={busy} onclick={confirmDelete}>
+        {isAndroid ? "Delete" : `Move to ${bin}`}
+      </button>
+    {/snippet}
+  </Modal>
+{/if}
 
 <style>
   .tabs {
@@ -180,9 +267,33 @@
     color: var(--text-2);
     font-size: 13.5px;
   }
-  .left {
+  .foot-left {
     margin-right: auto;
-    align-self: center;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px;
     font-size: 13px;
+  }
+  .icon-btn {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+    flex: none;
+  }
+  .danger {
+    color: var(--bad);
+  }
+  .danger-fill {
+    background: var(--bad);
+    color: var(--ink);
+  }
+  .confirm-body {
+    margin: 0;
+    font-size: 14px;
+    color: var(--text-2);
+    line-height: 1.5;
   }
 </style>

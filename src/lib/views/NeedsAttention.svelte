@@ -198,13 +198,16 @@
     }
   }
 
-  /** Puts every song of the split album under `albumArtist`, so it's one album again. */
-  async function merge(s: SplitAlbum, albumArtist: string) {
-    const ids = s.variants.filter((v) => v.albumArtist !== albumArtist).flatMap((v) => v.tracks.map((t) => t.id));
+  /** Puts every song of the split album under `albumArtist` (and `album` when titles vary), so it's one album again. */
+  async function merge(s: SplitAlbum, albumArtist: string, album?: string) {
+    const targetAlbum = album ?? (s.albumVaries ? s.album : undefined);
+    const ids = s.variants
+      .filter((v) => v.albumArtist !== albumArtist || (targetAlbum !== undefined && v.album !== targetAlbum))
+      .flatMap((v) => v.tracks.map((t) => t.id));
     busy = s.key;
     try {
-      const { later, change } = await api.writeTags(ids, { albumArtist });
-      app.showToast(`“${s.album}” is one album now, by ${albumArtist}${later ? ". The playing song’s file is updated when it finishes." : ""}`, app.undoAction(change));
+      const { later, change } = await api.writeTags(ids, { albumArtist, ...(targetAlbum ? { album: targetAlbum } : {}) });
+      app.showToast(`“${targetAlbum ?? s.album}” is one album now, by ${albumArtist}${later ? ". The playing song’s file is updated when it finishes." : ""}`, app.undoAction(change));
     } catch (e) {
       app.showToast(`Couldn't merge “${s.album}”: ${e}`);
     } finally {
@@ -514,7 +517,7 @@
     {:else if current === "splits"}
       <section>
         <p class="secondary about">
-          Songs of the same album, in the same folder, have different album artists, so the album shows up more than once. Pick the album artist
+          Songs of the same album have different album artists or title punctuation, so the album shows up more than once. Pick the name
           they should all have.
         </p>
         {#each issues.splits as s (s.key)}
@@ -522,14 +525,18 @@
             <Icon name="album" size={18} />
             <div class="lines">
               <span class="title">{s.album}</span>
-              <span class="sub" title={s.folder}>{s.variants.map((v) => `${v.albumArtist} (${songs(v.tracks.length)})`).join(" · ")}</span>
+              <span class="sub" title={s.folder}>
+                {s.variants.map((v) => `${s.albumVaries ? `${v.album} — ` : ""}${v.albumArtist} (${songs(v.tracks.length)})`).join(" · ")}
+              </span>
             </div>
             <div class="actions">
-              {#each s.variants.slice(0, 3) as v, i (v.albumArtist)}
-                <button class="pill ghost small" data-primary={i === 0 ? true : undefined} disabled={busy !== null} onclick={() => merge(s, v.albumArtist)}>Use {v.albumArtist}</button>
+              {#each s.variants.slice(0, 3) as v, i (`${v.albumArtist}\0${v.album}`)}
+                <button class="pill ghost small" data-primary={i === 0 ? true : undefined} disabled={busy !== null} onclick={() => merge(s, v.albumArtist, s.albumVaries ? v.album : undefined)}>
+                  Use {s.albumVaries ? `${v.album} · ${v.albumArtist}` : v.albumArtist}
+                </button>
               {/each}
               {#if !s.variants.some((v) => v.albumArtist === "Various Artists")}
-                <button class="pill ghost small" disabled={busy !== null} onclick={() => merge(s, "Various Artists")}>Various Artists</button>
+                <button class="pill ghost small" disabled={busy !== null} onclick={() => merge(s, "Various Artists", s.albumVaries ? s.album : undefined)}>Various Artists</button>
               {/if}
               {@render ignoreBtn("splits", s.key, `“${s.album}” left as it is`)}
             </div>
