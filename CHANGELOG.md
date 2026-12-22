@@ -2,6 +2,17 @@
 
 Each release's section here becomes the "What's new" of its GitHub release.
 
+## 0.4.1 (2026-12-22)
+
+- **Play counts stay with a song when its file is replaced.** Swap an MP3 for a FLAC, or move or rename a file, and
+  the song keeps its plays, as playlists and favorites already did. Cadence only does this when it's certain which
+  song it is. Plays lost this way before are looked for in your automatic backups after you update; a few come back a
+  day later.
+- **Undo gives plays back too.** Bring back a duplicate you removed, and it has its own plays again.
+- **Discover doesn't repeat itself.** A suggested song now waits at least 60 days before it can come back, also under
+  another spelling of its title or artist.
+- **Phone sync counts each play once,** also when the song's file was replaced on the computer.
+
 ## 0.4.0 (2026-12-06)
 
 - **Word-by-word lyrics from AMLL.** Cadence can now look up word-synced lyrics (with singers and translations where available) in the community AMLL TTML database. On by default, with its own toggle in Settings.
