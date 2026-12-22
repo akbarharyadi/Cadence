@@ -235,6 +235,7 @@ pub fn start_scan(ctx: Ctx) {
             started.elapsed() - read
         );
         let unchanged;
+        let gone;
         let again = {
             let mut lib = state.library.lock();
             // Loudness measured while this scan ran isn't in `previous`: keep it.
@@ -250,6 +251,7 @@ pub fn start_scan(ctx: Ctx) {
             let fingerprint = |s: &library::Snapshot| serde_json::to_vec(s).map(|b| crate::library::short_hash_bytes(&b)).ok();
             let new = library::Snapshot { tracks, albums };
             unchanged = fingerprint(&new).is_some_and(|f| fingerprint(&lib.snapshot) == Some(f));
+            gone = crate::mixes::playfollow::gone(&lib.snapshot.tracks, &new.tracks);
             lib.set_tracks(new.tracks, new.albums);
             lib.scanning = false;
             std::mem::take(&mut lib.rescan_pending)
@@ -259,6 +261,8 @@ pub fn start_scan(ctx: Ctx) {
         // The queue, the playlists and the favourites and ratings follow songs whose files moved
         // (only where it's certain which song is theirs now; the others keep their old ids).
         let followed = state.follow_moved(&queued, &listed);
+        // The history's plays too.
+        crate::mixes::playfollow::after_scan(&ctx, &gone);
         // Songs of a restored backup not found yet (nothing to do without any).
         crate::backup::retry_pending(&ctx);
         if followed.queue > 0 {

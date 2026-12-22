@@ -576,6 +576,13 @@ impl<'a> Finder<'a> {
         (was.path.is_empty() || really_gone(Path::new(was.path), &self.folders)).then_some((t, Found::Same))
     }
 
+    /// The song's new copy on its own album, whatever was followed before (`MOVES` may hold a copy
+    /// on another album, found before this one arrived).
+    pub fn on_own_album(&self, was: &Was) -> Option<&'a Track> {
+        let t = successor(was, &self.by_title, &self.aliases).filter(|t| match_key(&t.album) == match_key(was.album))?;
+        (was.path.is_empty() || really_gone(Path::new(was.path), &self.folders)).then_some(t)
+    }
+
     /// A move Cadence made or followed before (`MOVES`), to the song's latest id.
     fn known(&self, id: &str) -> Option<&'a Track> {
         let moves = MOVES.lock();

@@ -218,7 +218,9 @@ pub fn apply_payload(ctx: &Ctx, incoming: SyncPayload, key_to_id: &HashMap<Strin
         })
         .collect();
     if !events.is_empty() {
-        match crate::history::merge(&state.history, &state.data_dir, events, || Ok(())) {
+        // A play kept under the old id of a replaced file is that same play, not a new one.
+        let songs = crate::lbimport::library_songs(state);
+        match crate::history::merge_resolved(&state.history, &state.data_dir, events, &songs, || Ok(())) {
             Ok(m) if m.added > 0 => {
                 state.save_history();
                 ctx.emit("history-changed", ());
@@ -352,6 +354,26 @@ mod tests {
         // Strict metadata fallback finds pc2 without key.
         let by_meta = SongRef { key: None, title: "Intro".into(), artist: "Artist".into(), album: "Al".into(), duration: 200.5 };
         assert_eq!(resolve_song(&by_meta, &tracks, &by_id, &key_to_id, &finder).map(|t| t.id.as_str()), Some("pc2"));
+    }
+
+    #[test]
+    fn a_play_kept_under_a_replaced_files_old_id_is_not_added_again() {
+        let base = std::env::temp_dir().join(format!("cadence-sync-old-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("data")).unwrap();
+        struct Quiet;
+        impl crate::ctx::Host for Quiet {
+            fn emit(&self, _: &str, _: serde_json::Value) {}
+        }
+        let ctx = crate::hub::open(base.join("data"), &base.join("local"), std::sync::Arc::new(Quiet)).0;
+        ctx.state.library.lock().set_tracks(vec![track("sd-new", "Harbour", "Someone")], Vec::new());
+        ctx.state.history.lock().events = vec![PlayEvent { track_id: "sd-old".into(), album_id: "a".into(), at: 1_800_000_000, listened: 200.0, duration: 200.0, skipped: false }];
+        let sent = |at| SyncPlay { song: SongRef { key: Some("k".into()), title: "Harbour".into(), artist: "Someone".into(), album: "Al".into(), duration: 200.0 }, at, listened: 200.0, skipped: false };
+        let payload = SyncPayload { since: 0, plays: vec![sent(1_800_000_000), sent(1_800_000_900)], marks: Vec::new(), skips: Vec::new(), playlists: Vec::new(), deleted_playlists: Default::default() };
+        let keys = HashMap::from([("k".to_string(), "sd-new".to_string())]);
+        assert_eq!(apply_payload(&ctx, payload, &keys).plays_added, 1);
+        assert_eq!(ctx.state.history.lock().events.len(), 2);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

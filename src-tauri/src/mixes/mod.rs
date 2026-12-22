@@ -5,4 +5,6 @@ pub mod ai_api;
 pub mod daily;
 pub mod discover;
 pub mod genres;
+pub mod playfollow;
 pub mod stats_api;
+pub mod suggested;

@@ -160,7 +160,7 @@ impl Link {
         }
     }
 
-    fn track(&self, id: &str) -> Track {
+    pub(crate) fn track(&self, id: &str) -> Track {
         Track {
             id: id.to_string(),
             title: self.title.clone(),
@@ -762,6 +762,23 @@ fn flush(state: &AppState) {
 fn library_links(state: &AppState) -> HashMap<String, Link> {
     let lib = state.library.lock();
     lib.snapshot.tracks.iter().map(|t| (t.id.clone(), Link::of(t))).collect()
+}
+
+/// What the automatic snapshots in `backups/` know of the songs `wanted` (ids), the newest snapshot first.
+pub(crate) fn snapshot_links(data_dir: &Path, wanted: &HashSet<String>) -> HashMap<String, Link> {
+    let mut found = HashMap::new();
+    for (_, file) in listed(&backups_dir(data_dir), "auto") {
+        if found.len() == wanted.len() {
+            break;
+        }
+        let Ok(archive) = open(&file) else { continue };
+        for (id, link) in archive.links {
+            if wanted.contains(&id) {
+                found.entry(id).or_insert(link);
+            }
+        }
+    }
+    found
 }
 
 /// A snapshot of the data now into `backups/` (`kind`: "auto" or "safety").
@@ -1448,51 +1465,7 @@ fn follow_everywhere(state: &AppState, moved: &HashMap<String, String>, session:
     if state.playlists.lock().follow(moved) > 0 {
         state.save_playlists();
     }
-    // The new songs' albums, read before the history is locked (the library is never locked
-    // while holding the history).
-    let albums: HashMap<&str, String> = {
-        let lib = state.library.lock();
-        moved.values().filter_map(|id| lib.by_id.get(id).map(|&i| (id.as_str(), lib.snapshot.tracks[i].album_id.clone()))).collect()
-    };
-    let album_of = |id: &str| albums.get(id).cloned();
-    {
-        let mut h = state.history.lock();
-        let mut changed = false;
-        for e in h.events.iter_mut() {
-            if let Some(new) = moved.get(&e.track_id) {
-                e.track_id = new.clone();
-                if let Some(a) = album_of(new) {
-                    e.album_id = a;
-                }
-                changed = true;
-            }
-        }
-        if changed {
-            crate::state::write_json(&dir.join("history.json"), &*h);
-        }
-        // The archive's year files, rewritten whole where a play changed (under the history's
-        // lock: nothing is archived meanwhile).
-        for f in crate::history::archive_files(dir) {
-            let mut out = Vec::new();
-            let mut changed = false;
-            let read = crate::history::read_archive_from(&f, 0, |mut e| {
-                if let Some(new) = moved.get(&e.track_id) {
-                    e.track_id = new.clone();
-                    if let Some(a) = album_of(new) {
-                        e.album_id = a;
-                    }
-                    changed = true;
-                }
-                if serde_json::to_writer(&mut out, &e).is_ok() {
-                    out.push(b'\n');
-                }
-            });
-            if read.is_ok() && changed
-                && let Err(e) = crate::state::write_file(&f, &out, false) {
-                    log::warn!("can't save {}: {e}", f.display());
-                }
-        }
-    }
+    crate::mixes::playfollow::move_plays(state, moved);
     {
         let mut s = state.settings.lock();
         let before = s.skipped.clone();

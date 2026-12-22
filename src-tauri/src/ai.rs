@@ -899,8 +899,8 @@ pub struct RecommendCache {
     pub picks: Vec<Discovery>,
 }
 
-/// A song Discover suggested before comes back only when it's rated at least this well (and the
-/// listener still doesn't have it).
+/// A song Discover suggested before comes back only when it's rated at least this well, after a
+/// wait (`mixes::suggested`), and only if the listener still doesn't have it.
 pub const REPEAT_AT: u8 = 85;
 
 impl Discovery {
@@ -965,7 +965,7 @@ Return JSON only: {{\"picks\":[{{\"artist\":\"\",\"title\":\"\",\"similarity\":0
             String::new()
         } else {
             format!(
-                "Suggested to them before: {}. Suggest one of these again only if it's very well rated (rating {REPEAT_AT} or more).\n",
+                "Suggested to them lately: {}. Don't suggest any of these again.\n",
                 before.join("; ")
             )
         },

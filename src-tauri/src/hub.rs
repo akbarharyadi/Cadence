@@ -107,8 +107,9 @@ fn with_tracker<R>(f: impl FnOnce(&mut Tracker) -> R) -> R {
 }
 
 /// A finished play: into the history (and to ListenBrainz when it counts as a listen).
-fn record_play(ctx: &Ctx, scrobbler: Option<&scrobble::Scrobbler>, event: history::PlayEvent) {
+fn record_play(ctx: &Ctx, scrobbler: Option<&scrobble::Scrobbler>, mut event: history::PlayEvent) {
     let state = &ctx.state;
+    crate::mixes::playfollow::to_current(state, &mut event);
     if let Some(s) = scrobbler
         && scrobble::counts(event.listened, event.duration)
         && let Some(l) = listen_of(state, &event.track_id, event.at) {

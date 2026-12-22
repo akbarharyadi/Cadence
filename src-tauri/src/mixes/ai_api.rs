@@ -303,30 +303,9 @@ pub fn ai_still_new(ctx: &Ctx, picks: Vec<crate::ai::Discovery>) -> Vec<crate::a
     crate::catalog::still_new(picks, &ctx.state.library.lock().snapshot.tracks)
 }
 
-/// A song as Discover remembers it ("artist|title", lower-case).
-fn seen_key(d: &crate::ai::Discovery) -> String {
-    format!("{}|{}", d.artist.trim().to_lowercase(), d.title.trim().to_lowercase())
-}
-
-/// Songs Discover suggested before, oldest first: its own list (ai-recommend-seen.json), plus what
-/// earlier versions suggested before that list was kept (the last search, Home's old daily picks).
-fn seen_songs(dir: &std::path::Path) -> Vec<String> {
-    let mut seen: Vec<String> = crate::state::read_json(&dir.join("ai-recommend-seen.json"));
-    for name in ["ai-recommend.json", "ai-discover.json"] {
-        let old: crate::ai::RecommendCache = crate::state::read_json(&dir.join(name));
-        for d in &old.picks {
-            let k = seen_key(d);
-            if !seen.contains(&k) {
-                seen.insert(0, k);
-            }
-        }
-    }
-    seen
-}
-
 /// One Discover search: new songs (not in the library, not on an album in it) found by the AI on
-/// the web, with how similar and how well rated each is. A song suggested before comes back only
-/// when it's rated `REPEAT_AT` or better. What it found is remembered (ai-recommend-seen.json).
+/// the web, with how similar and how well rated each is. A song suggested before has to wait
+/// (`mixes::suggested`). What it found is remembered.
 fn recommend_now(ctx: &Ctx, basis: &str, value: &str) -> Result<crate::ai::RecommendCache, String> {
     let state = &ctx.state;
     let profile = profile(state);
@@ -335,10 +314,9 @@ fn recommend_now(ctx: &Ctx, basis: &str, value: &str) -> Result<crate::ai::Recom
     // The artists played most first: what the AI is told the library has (it can't take them all).
     let plays = state.history.lock().stats().plays;
     let owned = crate::mixes::discover::artists_by_plays(&library, &plays);
-    let seen_file = state.data_dir.join("ai-recommend-seen.json");
-    let mut seen = seen_songs(&state.data_dir);
-    let mut before: Vec<String> = seen.iter().rev().take(60).map(|k| k.replacen('|', " - ", 1)).collect();
-    let known: HashSet<String> = seen.iter().cloned().collect();
+    let now = crate::history::now();
+    let suggested = crate::mixes::suggested::Suggested::load(&state.data_dir, now);
+    let mut before = suggested.waiting(now);
     let mut picks: Vec<crate::ai::Discovery> = Vec::new();
     let mut failed = None;
     // The filters (owned, suggested before, not in the catalogues) can leave few: then it asks once
@@ -352,8 +330,9 @@ fn recommend_now(ctx: &Ctx, basis: &str, value: &str) -> Result<crate::ai::Recom
             }
         };
         before.extend(found.iter().map(|d| format!("{} - {}", d.artist, d.title)));
-        let fresh: Vec<_> = found.into_iter().filter(|d| !known.contains(&seen_key(d)) || d.rating >= crate::ai::REPEAT_AT).collect();
-        picks.extend(crate::catalog::check(fresh, &library));
+        let fresh: Vec<_> = found.into_iter().filter(|d| suggested.may_show(d, now)).collect();
+        // Once more after the check, which adds the names a song has in the other store.
+        picks.extend(crate::catalog::check(fresh, &library).into_iter().filter(|d| suggested.may_show(d, now)));
         picks = crate::ai::distinct_picks(picks);
         if picks.len() >= crate::mixes::discover::ENOUGH_PICKS {
             break;
@@ -363,16 +342,8 @@ fn recommend_now(ctx: &Ctx, basis: &str, value: &str) -> Result<crate::ai::Recom
         return Err(failed.unwrap_or_else(|| "Everything the DJ found you already have, or it suggested before. Try again or ask another way.".into()));
     }
     picks.sort_by(|a, b| b.score().cmp(&a.score()));
-    for d in &picks {
-        let k = seen_key(d);
-        if !seen.contains(&k) {
-            seen.push(k);
-        }
-    }
-    let excess = seen.len().saturating_sub(800);
-    seen.drain(..excess);
-    crate::state::write_json(&seen_file, &seen);
-    Ok(crate::ai::RecommendCache { basis: basis.to_string(), value: value.to_string(), at: crate::history::now(), picks })
+    crate::mixes::suggested::Suggested::remember(&state.data_dir, &picks, now);
+    Ok(crate::ai::RecommendCache { basis: basis.to_string(), value: value.to_string(), at: now, picks })
 }
 
 /// Discover: new songs for the listener's last 30 days ("month"), an artist, a genre, or a request
