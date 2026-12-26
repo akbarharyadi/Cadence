@@ -2,6 +2,18 @@
 
 Each release's section here becomes the "What's new" of its GitHub release.
 
+## 0.4.2 (2026-12-27)
+
+- **Filter and shuffle Songs by language.** The Songs page now shows language pills (English, Japanese, Chinese,
+  Korean, Indonesian, Malay, and Unknown) detected on this computer from scripts, saved lyrics, artist country, and
+  album or artist majority. Play, shuffle, or save any language filter as a smart playlist in one click, or run
+  “Shuffle Japanese songs” (and other languages) from the command palette.
+- **Language rule in smart playlists.** Build smart playlists with “Language is / is not …” rules (also supported
+  when keeping smart playlists on your phone).
+- **Fix a song's or album's language by hand.** Right-click any song, selection of songs, or album and choose “Set
+  Language…” to override detection or mark a song as Unknown, with Undo. Your choices follow moved files, carry
+  into Your Stats and Ask the DJ, and are included in backups.
+
 ## 0.4.1 (2026-12-22)
 
 - **Play counts stay with a song when its file is replaced.** Swap an MP3 for a FLAC, or move or rename a file, and
