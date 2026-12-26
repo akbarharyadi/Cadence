@@ -229,6 +229,10 @@ pub fn voice_use(ctx: &Ctx, track_id: String, on: bool) -> Result<crate::lyrics:
     Ok(ctx.voice.apply(&track, resolve_lyrics(&ctx.state, &track)))
 }
 pub fn get_playlists(ctx: &Ctx) -> Vec<crate::playlists::Playlist> { ctx.state.playlists.lock().items.clone() }
+pub fn get_song_languages(ctx: &Ctx) -> Result<crate::library::languages::SongLanguages, String> { crate::library::languages::get_song_languages(ctx) }
+pub fn set_song_languages(ctx: &Ctx, ids: Vec<String>, lang: Option<String>) -> Result<crate::library::languages::SongLanguages, String> {
+    crate::library::languages::set_song_languages(ctx, ids, lang)
+}
 pub fn delete_playlist(ctx: &Ctx, id: String) {
     ctx.state.playlists.lock().remove(&id);
     ctx.state.save_playlists();
@@ -368,6 +372,8 @@ macro_rules! cadence_commands {
             plain set_skipped(ids: Vec<String>, skip: bool) -> ();
             plain set_skip_instrumentals(enabled: bool) -> ();
             plain get_marks() -> std::collections::HashMap<String, $crate::marks::Mark>;
+            blocking get_song_languages() -> $crate::library::languages::SongLanguages;
+            blocking set_song_languages(ids: Vec<String>, lang: Option<String>) -> $crate::library::languages::SongLanguages;
             plain set_rating(ids: Vec<String>, rating: u8) -> ();
             plain set_loved(ids: Vec<String>, loved: bool) -> ();
             blocking get_lyrics(track_id: String) -> $crate::lyrics::Lyrics;

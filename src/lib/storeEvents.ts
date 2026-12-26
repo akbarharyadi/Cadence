@@ -16,6 +16,7 @@ import {
   type WaveformJob,
 } from "./api";
 import { savedTheme, type Theme } from "./storeHelpers";
+import { songLanguages } from "./songLanguages.svelte.js";
 
 export interface StoreEventHost {
   tracks: { length: number };
@@ -81,6 +82,7 @@ function bindPlaybackAndLibrary(host: StoreEventHost) {
     listenHere<boolean>("window-visible", (e) => setWindowVisible(e.payload)),
     listen("library-changed", async () => {
       host.searchKeysOutdated();
+      songLanguages.invalidate(true);
       if (!host.identity) void host.identityRun();
       await Promise.all([host.loadLibrary(), host.loadMarks()]);
       host.scan = null;
@@ -99,6 +101,7 @@ function bindPlaybackAndLibrary(host: StoreEventHost) {
     listen("attention-changed", () => host.loadAttentionPrefs()),
     listen("history-changed", () => host.historyLater()),
     listen("marks-changed", () => host.loadMarks()),
+    listen("song-languages-changed", () => songLanguages.invalidate(true)),
     listen("changes-changed", () => host.changesVersion++),
     listen("playlists-changed", () => api.playlists().then((p) => (host.playlists = p)).catch(() => {})),
     listen("skips-changed", () =>
@@ -112,6 +115,7 @@ function bindPlaybackAndLibrary(host: StoreEventHost) {
     listen<number>("artist-identity-changed", (e) => {
       host.identityChanged(e.payload);
       host.searchKeysOutdated();
+      songLanguages.invalidate(true);
     }),
     listen("search-keys-changed", () => host.searchKeysOutdated(true)),
   ];

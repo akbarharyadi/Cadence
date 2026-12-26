@@ -199,6 +199,8 @@ pub struct Song<'a> {
     pub hint: ArtistHint,
     /// What the song's saved lyrics say, if it has any (`of_lyrics`).
     pub lyrics: Option<Guess>,
+    /// A language set by hand (bypasses guessing; `Some(Lang::Unknown)` blocks majority fill).
+    pub override_lang: Option<Lang>,
 }
 
 #[derive(Default)]
@@ -249,6 +251,9 @@ pub fn tag(songs: &[Song]) -> Vec<Guess> {
     let mut out: Vec<Guess> = songs
         .iter()
         .map(|s| {
+            if let Some(l) = s.override_lang {
+                return Guess::new(l, 1.0);
+            }
             let mut best = Guess::UNKNOWN;
             let mut consider = |g: Guess| {
                 if g.lang != Lang::Unknown && g.conf > best.conf {
@@ -312,7 +317,7 @@ pub fn tag(songs: &[Song]) -> Vec<Guess> {
             }
         }
         for (s, g) in songs.iter().zip(out.iter_mut()) {
-            if g.lang != Lang::Unknown && g.conf >= 0.5 {
+            if g.conf >= 0.5 {
                 continue;
             }
             let Some(v) = votes.get(&key(s)) else { continue };
@@ -466,7 +471,7 @@ pub mod tests {
     }
 
     fn song<'a>(title: &'a str, artist: &'a str, album_id: &'a str, hint: ArtistHint, lyrics: Option<Guess>) -> Song<'a> {
-        Song { title, artist, album: "", album_id, artist_key: artist, hint, lyrics }
+        Song { title, artist, album: "", album_id, artist_key: artist, hint, lyrics, override_lang: None }
     }
 
     #[test]
@@ -513,5 +518,23 @@ pub mod tests {
         assert!(g[4].conf < g[3].conf, "Han only with nothing known is less sure");
         assert!(g[12].conf < g[10].conf, "the album's majority is less sure than lyrics");
         assert_eq!(g[7].conf, 0.0);
+    }
+
+    #[test]
+    fn manual_overrides_win_and_unknown_blocks_majority() {
+        let ja_artist = ArtistHint { lang: Some(Lang::Ja), country: None };
+        let mut s0 = song("よるのうた", "Band", "a1", ja_artist, None);
+        s0.override_lang = Some(Lang::En);
+        let mut s1 = song("One", "Band", "a2", ArtistHint::default(), None);
+        s1.override_lang = Some(Lang::Id);
+        let mut s2 = song("Two", "Band", "a2", ArtistHint::default(), None);
+        s2.override_lang = Some(Lang::Id);
+        let s3 = song("Three", "Band", "a2", ArtistHint::default(), None);
+        let mut s4 = song("Four", "Band", "a2", ArtistHint::default(), None);
+        s4.override_lang = Some(Lang::Unknown);
+        let g = tag(&[s0, s1, s2, s3, s4]);
+        assert_eq!(g[0], Guess { lang: Lang::En, conf: 1.0 });
+        assert_eq!(g[3].lang, Lang::Id, "known overrides vote for the album majority");
+        assert_eq!(g[4], Guess { lang: Lang::Unknown, conf: 1.0 }, "explicit unknown is not overwritten");
     }
 }

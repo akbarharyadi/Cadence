@@ -144,9 +144,15 @@ fn chosen(ctx: &Ctx) -> (Choice, Vec<Track>, select::Picked) {
     let marks = ctx.state.marks.lock().view();
     let skipped = ctx.state.settings.lock().skipped.clone();
     let ids = crate::identity::current();
+    // Before locking `library`: `dj::facts` acquires `library.lock()` internally.
+    let langs = if playlists.iter().any(|p| choice.playlists.contains(&p.id) && p.smart.is_some()) {
+        crate::library::languages::snapshot(&ctx.state).langs
+    } else {
+        HashMap::new()
+    };
     let lib = ctx.state.library.lock();
     let tracks = &lib.snapshot.tracks;
-    let input = select::Input { tracks, playlists: &playlists, events: &events, history: &history, marks: &marks, skipped: &skipped, ids: &ids, now: now() };
+    let input = select::Input { tracks, playlists: &playlists, events: &events, history: &history, marks: &marks, langs: &langs, skipped: &skipped, ids: &ids, now: now() };
     let picked = select::pick(&choice, &input);
     let by_id: HashMap<&str, &Track> = tracks.iter().map(|t| (t.id.as_str(), t)).collect();
     let songs = picked.songs.iter().filter_map(|id| by_id.get(id.as_str()).map(|t| (*t).clone())).collect();

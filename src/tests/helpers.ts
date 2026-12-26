@@ -2,6 +2,7 @@
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import type { Album, Mix, Playlist, Status, Track } from "#lib/api.js";
 import { app } from "#lib/store.svelte.js";
+import { songLanguages } from "#lib/songLanguages.svelte.js";
 
 let seq = 0;
 
@@ -209,6 +210,7 @@ export function resetApp(init: { tracks?: Track[]; albums?: Album[]; playlists?:
   app.discoverState = "idle";
   app.aiNewState = "idle";
   app.aiMixesState = "idle";
+  songLanguages.reset();
 }
 
 /** Lets pending promises (mocked IPC answers) and Svelte's effects settle. */

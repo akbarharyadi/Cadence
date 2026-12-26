@@ -23,7 +23,7 @@ describe("The right-click menu", () => {
     await selectBAndD(user);
     await user.pointer({ keys: "[MouseRight]", target: row("Song D") });
     expect(selected()).toEqual(["Song B", "Song D"]);
-    expect(menuLabels()).toEqual(["Play 2 Songs", "Play Next", "Add to Queue", "Add to Playlist…", "Add to Favorites", "Edit Info…", "Skip These Songs"]);
+    expect(menuLabels()).toEqual(["Play 2 Songs", "Play Next", "Add to Queue", "Add to Playlist…", "Add to Favorites", "Edit Info…", "Set Language…", "Skip These Songs"]);
     for (const single of ["Go to Album", "Go to Artist", "Start Sound Radio", "Songs That Sound Like This", "Fix Song Info…", "Change Cover…"]) {
       expect(menuLabels()).not.toContain(single);
     }

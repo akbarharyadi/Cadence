@@ -55,6 +55,7 @@ pub fn open(data_dir: PathBuf, local_dir: &Path, host: Arc<dyn Host>) -> (Ctx, R
         engine,
         history: Mutex::new(history),
         marks: Mutex::new(read_json(&data_dir.join("marks.json"))),
+        language_overrides: Mutex::new(read_json(&data_dir.join(crate::library::languages::FILE))),
         sleep: Default::default(),
         health: crate::health::Health::new(read_json(&data_dir.join("health.json"))),
         playlists: Mutex::new(playlists),

@@ -18,6 +18,7 @@ use crate::audio::loudness::{GainInfo, SongGain, parse_tag_number};
 
 pub mod api;
 pub mod edit_api;
+pub mod languages;
 pub mod remove_skipped;
 mod rescan;
 

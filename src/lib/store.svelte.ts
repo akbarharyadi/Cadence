@@ -10,6 +10,7 @@ import { api, artChanged, artistIndex, type Album, type AiMix, type AiSettings, 
 import { deviceName } from "./devices";
 import { throttled } from "./throttle";
 import { phoneSync } from "./phoneSync.svelte.js";
+import { songLanguages } from "./songLanguages.svelte.js";
 import {
   android,
   animateTransition as animate,
@@ -1153,6 +1154,7 @@ class AppState {
             { label: "Edit Info…", icon: "edit", action: () => (this.tagEditing = [t]) },
           ]),
       { label: "Change Cover…", icon: "album", action: () => (this.coverEditing = t.albumId) },
+      { label: "Set Language…", icon: "globe", action: () => (songLanguages.editing = [t]) },
       { label: "Go to Artist", icon: "artist", action: () => this.go({ name: "artist", artist: this.artistOf(t.albumArtist) }) },
       this.skippedSet.has(t.id)
         ? { label: "Stop Skipping", icon: "skip", action: () => this.setSkipped([t], false) }
@@ -1181,6 +1183,7 @@ class AppState {
         : { label: "Add to Favorites", icon: "heart", action: () => this.setLoved(unique, true) },
       { label: "Rating", rating: { value: rating, set: (stars) => this.setRating(unique, stars) }, action: () => {} },
       ...(unique.some((t) => t.cue) ? [] : [{ label: "Edit Info…", icon: "edit", action: () => (this.tagEditing = unique) }]),
+      { label: "Set Language…", icon: "globe", action: () => (songLanguages.editing = unique) },
       skipped
         ? { label: "Stop Skipping", icon: "skip", action: () => this.setSkipped(unique, false) }
         : { label: "Skip These Songs", icon: "skip", action: () => this.setSkipped(unique, true) },
@@ -1202,6 +1205,7 @@ class AppState {
         ? []
         : [{ label: "Fix Album Info…", icon: "sparkle", action: () => (this.fixingAlbum = album) }]),
       { label: "Change Cover…", icon: "album", action: () => (this.coverEditing = album.id) },
+      { label: "Set Language…", icon: "globe", action: () => (songLanguages.editing = this.albumTracks(album)) },
       { label: "Go to Artist", icon: "artist", action: () => this.go({ name: "artist", artist: this.artistOf(album.artist) }) },
     ]);
   }

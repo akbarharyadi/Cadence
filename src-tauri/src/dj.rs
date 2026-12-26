@@ -100,6 +100,7 @@ pub struct TrackIn<'a> {
     pub year: Option<u32>,
     pub secs: f64,
     pub added: u64,
+    pub override_lang: Option<Lang>,
 }
 
 /// The genres of a tag: "Pop; Rock", "Pop/Rock" and "Pop, Rock" are two each.
@@ -202,7 +203,7 @@ pub fn build_facts(tracks: &[TrackIn], traits: &HashMap<String, Traits>, lyrics:
             album,
             added: t.added,
         });
-        songs_in.push(crate::songlang::Song { title: t.title, artist: t.artist, album: t.album, album_id: t.album_id, artist_key: "", hint, lyrics: lyrics.get(t.id).copied() });
+        songs_in.push(crate::songlang::Song { title: t.title, artist: t.artist, album: t.album, album_id: t.album_id, artist_key: "", hint, lyrics: lyrics.get(t.id).copied(), override_lang: t.override_lang });
     }
     for (g, sp) in f.genres.iter_mut().zip(spellings) {
         if let Some((name, _)) = sp.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))) {
@@ -245,7 +246,7 @@ pub fn build_facts(tracks: &[TrackIn], traits: &HashMap<String, Traits>, lyrics:
         })
         .collect();
     for s in f.songs.iter_mut() {
-        s.artist_lang = majority.get(&s.artist_key).copied().unwrap_or(Lang::Unknown);
+        s.artist_lang = if s.lang == Lang::Unknown && s.lang_conf >= 1.0 { Lang::Unknown } else { majority.get(&s.artist_key).copied().unwrap_or(Lang::Unknown) };
     }
     f.languages = langs.into_iter().collect();
     f.languages.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -341,9 +342,10 @@ pub fn facts(state: &crate::state::AppState) -> Arc<Facts> {
         .collect();
     let wanted: Vec<(&str, &str, bool)> = tracks.iter().map(|t| (t.id.as_str(), t.title.as_str(), japanese.get(t.artist.as_str()).copied().unwrap_or(false))).collect();
     let lyrics = crate::songlang::lyric_languages(&state.data_dir, &wanted);
+    let overrides = state.language_overrides.lock().langs();
     let input: Vec<TrackIn> = tracks
         .iter()
-        .map(|t| TrackIn { id: &t.id, title: &t.title, artist: &t.artist, album: &t.album, album_id: &t.album_id, genre: &t.genre, year: t.year, secs: t.duration, added: t.added })
+        .map(|t| TrackIn { id: &t.id, title: &t.title, artist: &t.artist, album: &t.album, album_id: &t.album_id, genre: &t.genre, year: t.year, secs: t.duration, added: t.added, override_lang: overrides.get(&t.id).copied() })
         .collect();
     let f = Arc::new(build_facts(&input, &traits, &lyrics, &id));
     log::info!(
@@ -1766,7 +1768,7 @@ mod tests {
         let input: Vec<TrackIn> = lib
             .tracks
             .iter()
-            .map(|t| TrackIn { id: &t.id, title: &t.title, artist: &t.artist, album: &t.album, album_id: &t.album_id, genre: &t.genre, year: t.year, secs: t.duration, added: t.added })
+            .map(|t| TrackIn { id: &t.id, title: &t.title, artist: &t.artist, album: &t.album, album_id: &t.album_id, genre: &t.genre, year: t.year, secs: t.duration, added: t.added, override_lang: None })
             .collect();
         build_facts(&input, &lib.traits, &lib.lyrics, id)
     }
@@ -2195,7 +2197,7 @@ mod tests {
             w.last.insert(t.id.clone(), w.now - 100 * DAY);
         }
         let started = std::time::Instant::now();
-        let input: Vec<TrackIn> = tracks.iter().map(|t| TrackIn { id: &t.id, title: &t.title, artist: &t.artist, album: &t.album, album_id: &t.album_id, genre: &t.genre, year: t.year, secs: t.duration, added: 0 }).collect();
+        let input: Vec<TrackIn> = tracks.iter().map(|t| TrackIn { id: &t.id, title: &t.title, artist: &t.artist, album: &t.album, album_id: &t.album_id, genre: &t.genre, year: t.year, secs: t.duration, added: 0, override_lang: None }).collect();
         let f = build_facts(&input, &traits, &lyrics, &id);
         let built = started.elapsed();
         let plan = Plan { languages: vec![Lang::Id], moods: vec!["calm".into()], genres: vec!["Ballad".into()], familiarity: Familiarity::Forgotten, count: Some(25), ..Default::default() };

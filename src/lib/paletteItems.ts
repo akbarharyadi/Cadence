@@ -5,7 +5,9 @@ import { PLACES } from "./places";
 import { albumFields, artistFields, fold, ranked, trackFields, type Extra } from "./searchIndex";
 import { extraMatch } from "./searchKeys";
 import { keysOf } from "./shortcuts";
+import { LANGUAGE_WORDS, langOf, languageCounts } from "./languages";
 import { newSmart } from "./smart";
+import { songLanguages } from "./songLanguages.svelte.js";
 import { app, type Artist, type View } from "./store.svelte.js";
 import { updates } from "./updates.svelte.js";
 import { uiZoom } from "./uiZoom.svelte.js";
@@ -59,6 +61,30 @@ export function pageItems(): PaletteItem[] {
   return out;
 }
 
+function languageShuffleItems(): PaletteItem[] {
+  const langs = untrack(() => songLanguages.langs);
+  const tracks = untrack(() => app.tracks);
+  if (!langs) return [];
+  return languageCounts(tracks, langs)
+    .filter((item) => item.code !== "unknown")
+    .map((item) => {
+      const code = item.code as Exclude<typeof item.code, "unknown">;
+      return make(
+        "action",
+        `shuffle-lang:${code}`,
+        `Shuffle ${item.label} songs`,
+        "shuffle",
+        () => {
+          const matched = app.tracks.filter((t) => langOf(t.id, songLanguages.langs) === code);
+          if (!matched.length) return;
+          app.shuffleTracks(matched);
+          app.showToast(`Shuffling ${matched.length} ${item.label} ${matched.length === 1 ? "song" : "songs"}`);
+        },
+        { words: `${LANGUAGE_WORDS[code]} language shuffle random` },
+      );
+    });
+}
+
 /** Things to do. Those that need a song playing are left out when none is (checked when the palette opens). */
 export function actionItems(): PaletteItem[] {
   const playing = untrack(() => !!app.current);
@@ -74,6 +100,7 @@ export function actionItems(): PaletteItem[] {
         ]
       : []),
     a("shuffle", "Shuffle on or off", "shuffle", () => app.toggleShuffle(), "shuffle", "random"),
+    ...languageShuffleItems(),
     a("repeat", "Repeat mode: off, all, this song", "repeat", () => app.cycleRepeat(), "repeat", "loop"),
     ...(playing
       ? [

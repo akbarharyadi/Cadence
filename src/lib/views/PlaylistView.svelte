@@ -9,16 +9,23 @@
 </script>
 
 <script lang="ts">
+  import { untrack } from "svelte";
   import { artUrl, formatDuration, type Album, type Playlist, type Track } from "#lib/api.js";
   import Icon from "#lib/components/Icon.svelte";
   import Modal from "#lib/components/Modal.svelte";
   import TrackList from "#lib/components/TrackList.svelte";
+  import { smartUsesLanguage } from "#lib/languages.js";
   import { startExport } from "#lib/playlistTransfer.svelte.js";
   import { describe, evaluate } from "#lib/smart.js";
+  import { songLanguages } from "#lib/songLanguages.svelte.js";
   import { app } from "#lib/store.svelte.js";
 
   let { id }: { id: string } = $props();
   const p = $derived(app.playlists.find((x) => x.id === id));
+  const checkingLangs = $derived(!!p?.smart && smartUsesLanguage(p.smart) && !songLanguages.data);
+  $effect(() => {
+    if (p?.smart && smartUsesLanguage(p.smart)) untrack(() => void songLanguages.ensure());
+  });
   // A normal playlist's rows: the songs the library still has, each with its real position in
   // `trackIds`. Ids the library doesn't have stay in the playlist (the file may come back), so a
   // row's number is not its position there: edits go through `pos`, never the row's index.
@@ -28,7 +35,7 @@
       return t ? [{ t, pos }] : [];
     }),
   );
-  const tracks = $derived<Track[]>(!p ? [] : p.smart ? evaluate(p.smart, app.tracks, app.listening, app.marks, p.id) : rows.map((r) => r.t));
+  const tracks = $derived<Track[]>(!p ? [] : p.smart ? evaluate(p.smart, app.tracks, app.listening, app.marks, p.id, songLanguages.langs) : rows.map((r) => r.t));
   const missing = $derived(!p || p.smart ? 0 : p.trackIds.length - rows.length);
   const covers = $derived([...new Set(tracks.map((t) => app.albumById.get(t.albumId)?.artSmall).filter(Boolean))].slice(0, 4) as string[]);
   const time = $derived(tracks.reduce((s, t) => s + t.duration, 0));
@@ -176,6 +183,8 @@
           extraMenu={p.smart ? undefined : (_t, i) => [{ label: "Remove from this playlist", icon: "trash", action: () => removeAt(i) }]}
         />
         {#if !p.smart}<p class="hint">Drag songs to change the order.</p>{/if}
+      {:else if checkingLangs}
+        <p class="empty">Checking song languages…</p>
       {:else if p.smart}
         <p class="empty">No songs match these rules yet. <button class="link" onclick={() => (app.smartEditing = structuredClone($state.snapshot(p)))}>Edit the rules</button></p>
       {:else if missing}

@@ -2,7 +2,9 @@
 // steps that start them (PlaylistTransfer.svelte draws the dialogs; they're mounted once, in the page).
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, type Playlist, type PlaylistFiles, type PlaylistImport } from "#lib/api.js";
+import { smartUsesLanguage } from "#lib/languages.js";
 import { evaluate } from "#lib/smart.js";
+import { songLanguages } from "#lib/songLanguages.svelte.js";
 import { app } from "#lib/store.svelte.js";
 
 export const onAndroid = typeof navigator !== "undefined" && navigator.userAgent.includes("Android");
@@ -24,16 +26,30 @@ export const transfer = new Transfer();
 
 /** The songs a playlist has now: a smart playlist's are worked out from its rules. */
 export function playlistIds(p: Playlist): string[] {
-  if (p.smart) return evaluate(p.smart, app.tracks, app.listening, app.marks, p.id).map((t) => t.id);
+  if (p.smart) return evaluate(p.smart, app.tracks, app.listening, app.marks, p.id, songLanguages.langs).map((t) => t.id);
   return [...p.trackIds];
 }
 
 export function startExport(p: Playlist) {
-  transfer.exporting = { kind: "one", name: p.name, ids: playlistIds(p) };
+  const open = () => {
+    transfer.exporting = { kind: "one", name: p.name, ids: playlistIds(p) };
+  };
+  if (p.smart && smartUsesLanguage(p.smart) && !songLanguages.data) {
+    void songLanguages.ensure().then(open, open);
+    return;
+  }
+  open();
 }
 
 export function startExportAll() {
-  transfer.exporting = { kind: "all", items: app.playlists.map((p) => ({ name: p.name, ids: playlistIds(p) })) };
+  const open = () => {
+    transfer.exporting = { kind: "all", items: app.playlists.map((p) => ({ name: p.name, ids: playlistIds(p) })) };
+  };
+  if (app.playlists.some((p) => p.smart && smartUsesLanguage(p.smart)) && !songLanguages.data) {
+    void songLanguages.ensure().then(open, open);
+    return;
+  }
+  open();
 }
 
 /** Reads and matches the files; the first result is then asked about. */

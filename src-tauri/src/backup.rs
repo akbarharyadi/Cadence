@@ -62,6 +62,7 @@ const WHOLE: &[&str] = &[
     "settings.json",
     "playlists.json",
     "marks.json",
+    crate::library::languages::FILE,
     "history.json",
     "session.json",
     "attention.json",
@@ -407,6 +408,9 @@ fn mentioned(data_dir: &Path) -> (HashSet<String>, HashSet<String>) {
         && let Some(items) = v.get("items").and_then(|i| i.as_object()) {
             kept.extend(items.keys().cloned());
         }
+    if let Some(lo) = read(crate::library::languages::FILE).and_then(|b| serde_json::from_slice::<crate::library::languages::LanguageOverrides>(&b).ok()) {
+        kept.extend(lo.items.into_keys());
+    }
     if let Some(p) = read("playlists.json").and_then(|b| serde_json::from_slice::<crate::playlists::Playlists>(&b).ok()) {
         kept.extend(p.items.into_iter().flat_map(|p| p.track_ids));
     }
@@ -541,6 +545,7 @@ fn check(name: &str, bytes: &[u8]) -> Result<(), String> {
                 "settings.json" => serde_json::from_slice::<crate::state::Settings>(bytes).map(drop),
                 "playlists.json" => serde_json::from_slice::<crate::playlists::Playlists>(bytes).map(drop),
                 "marks.json" => serde_json::from_slice::<crate::marks::Marks>(bytes).map(drop),
+                f if f == crate::library::languages::FILE => serde_json::from_slice::<crate::library::languages::LanguageOverrides>(bytes).map(drop),
                 "history.json" => serde_json::from_slice::<crate::history::History>(bytes).map(drop),
                 "session.json" => serde_json::from_slice::<crate::state::Session>(bytes).map(drop),
                 "attention.json" => serde_json::from_slice::<crate::attention::Attention>(bytes).map(drop),
@@ -685,6 +690,11 @@ fn describe(a: &Archive) -> Vec<String> {
     }
     if let Some(m) = get("marks.json").and_then(|b| serde_json::from_slice::<crate::marks::Marks>(b).ok()) {
         out.push(format!("Favorites and ratings ({})", count(m.view().len(), "song", "songs")));
+    }
+    if let Some(lo) = get(crate::library::languages::FILE).and_then(|b| serde_json::from_slice::<crate::library::languages::LanguageOverrides>(b).ok())
+        && !lo.items.is_empty()
+    {
+        out.push(format!("Song languages you set ({})", count(lo.items.len(), "song", "songs")));
     }
     let live = get("history.json").and_then(|b| serde_json::from_slice::<crate::history::History>(b).ok()).map_or(0, |h| h.events.len());
     let archived: usize = a
@@ -1269,6 +1279,13 @@ fn put_back(dir: &Path, state: Option<&AppState>, a: &Archive) -> Result<PutBack
                     **m = serde_json::from_slice(bytes).map_err(io)?;
                 }
             }
+            (Kind::Whole, f) if f == crate::library::languages::FILE => {
+                let mut lo = state.map(|s| s.language_overrides.lock());
+                write_one(dir, name, bytes, true, &mut out.held)?;
+                if let Some(lo) = lo.as_mut() {
+                    **lo = serde_json::from_slice(bytes).map_err(io)?;
+                }
+            }
             (Kind::Whole, "history.json") => {
                 // The archive with it, under the history's lock (plays are archived under it too).
                 let mut h = state.map(|s| s.history.lock());
@@ -1377,6 +1394,7 @@ pub(crate) fn relink(state: &AppState, links: &HashMap<String, Link>, lyrics: &[
     let session: crate::state::Session = std::fs::read(dir.join("session.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     // The ids the data mentions.
     let mut kept: HashSet<String> = state.marks.lock().view().into_keys().collect();
+    kept.extend(state.language_overrides.lock().items.keys().cloned());
     kept.extend(state.playlists.lock().items.iter().flat_map(|p| p.track_ids.iter().cloned()));
     kept.extend(state.settings.lock().skipped.iter().cloned());
     kept.extend(session.queue.iter().cloned());
@@ -1388,7 +1406,10 @@ pub(crate) fn relink(state: &AppState, links: &HashMap<String, Link>, lyrics: &[
             heard.insert(e.track_id);
         });
     }
-    let marked: HashMap<String, Track> = state.marks.lock().as_tracks().into_iter().map(|t| (t.id.clone(), t)).collect();
+    let mut marked: HashMap<String, Track> = state.marks.lock().as_tracks().into_iter().map(|t| (t.id.clone(), t)).collect();
+    for t in state.language_overrides.lock().as_tracks() {
+        marked.entry(t.id.clone()).or_insert(t);
+    }
     let folders = state.settings.lock().folders.clone();
     let roots: Vec<PathBuf> = folders.iter().map(PathBuf::from).collect();
     let pairs: Vec<(String, String)> = {
@@ -1461,6 +1482,14 @@ fn follow_everywhere(state: &AppState, moved: &HashMap<String, String>, session:
     };
     if marks_moved > 0 {
         state.save_marks();
+    }
+    let langs_moved = {
+        let lib = state.library.lock();
+        let mut lo = state.language_overrides.lock();
+        lo.follow(moved, |id| lib.by_id.get(id).map(|&i| &lib.snapshot.tracks[i]))
+    };
+    if langs_moved > 0 {
+        crate::library::languages::save(state);
     }
     if state.playlists.lock().follow(moved) > 0 {
         state.save_playlists();
@@ -2657,6 +2686,27 @@ mod tests {
         assert!(recover_interrupted(&data).is_none(), "not a second time");
         assert_eq!(std::fs::read(data.join("playlists.json")).unwrap(), br#"{"items":[]}"#);
         drop(held);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn language_overrides_are_backed_up_validated_and_restored() {
+        let _one = SERIAL.lock();
+        let b = base("lang-overrides");
+        let data = b.join("data");
+        fill(&data);
+        let file = crate::library::languages::FILE;
+        let saved = r#"{"items":{"s1":{"lang":"ja","title":"Lemon","artist":"Kenshi Yonezu","album":"Lemon","duration":255.0}}}"#;
+        std::fs::write(data.join(file), saved).unwrap();
+        let out = b.join("out").join("lang.zip");
+        create(&data, &out, "manual", &no_links).unwrap();
+        assert!(names(&out).contains(&file.to_string()));
+        assert!(preview(&out).unwrap().replaces.iter().any(|s| s.contains("Song languages you set (1 song)")));
+        let ctx = core(&b);
+        std::fs::write(data.join(file), r#"{"items":{}}"#).unwrap();
+        *ctx.state.language_overrides.lock() = Default::default();
+        restore(&ctx, &out).unwrap();
+        assert_eq!(ctx.state.language_overrides.lock().langs().get("s1"), Some(&crate::songlang::Lang::Ja));
         let _ = std::fs::remove_dir_all(&b);
     }
 }

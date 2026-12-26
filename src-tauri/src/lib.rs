@@ -299,6 +299,8 @@ pub fn run() {
             commands::set_skipped,
             commands::set_skip_instrumentals,
             commands::get_marks,
+            commands::get_song_languages,
+            commands::set_song_languages,
             commands::set_sleep_timer,
             commands::get_sleep_timer,
             commands::clear_up_next,

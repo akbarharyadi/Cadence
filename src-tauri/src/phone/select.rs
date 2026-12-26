@@ -41,6 +41,7 @@ pub struct Input<'a> {
     pub events: &'a [PlayEvent],
     pub history: &'a HistoryStats,
     pub marks: &'a HashMap<String, Mark>,
+    pub langs: &'a HashMap<String, String>,
     pub skipped: &'a BTreeSet<String>,
     pub ids: &'a Identity,
     pub now: u64,
@@ -53,7 +54,7 @@ pub fn pick(c: &Choice, i: &Input) -> Picked {
     for id in &c.playlists {
         match i.playlists.iter().find(|p| &p.id == id) {
             Some(p) if p.smart.is_none() => chosen.extend(p.track_ids.iter().map(String::as_str)),
-            Some(p) => match p.smart.as_ref().and_then(|s| super::smart::evaluate(s, i.tracks, i.history, i.marks, i.now, &p.id)) {
+            Some(p) => match p.smart.as_ref().and_then(|s| super::smart::evaluate(s, i.tracks, i.history, i.marks, i.langs, i.now, &p.id)) {
                 Some(matched) => chosen.extend(matched.into_iter().map(|t| t.id.as_str())),
                 None => not_sent_playlists += 1,
             },
@@ -122,7 +123,8 @@ mod tests {
         let ids = Identity::default();
         let history = HistoryStats::default();
         let marks = HashMap::new();
-        pick(c, &Input { tracks, playlists, events, history: &history, marks: &marks, skipped: &skipped, ids: &ids, now: 1_000_000_000 })
+        let langs = HashMap::new();
+        pick(c, &Input { tracks, playlists, events, history: &history, marks: &marks, langs: &langs, skipped: &skipped, ids: &ids, now: 1_000_000_000 })
     }
 
     #[test]

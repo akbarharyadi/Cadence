@@ -35,6 +35,14 @@ export interface Mark {
   loved: boolean;
 }
 
+/** Detected and manually overridden song languages. */
+export interface SongLanguages {
+  /** Track id → language code (omits "unknown"). */
+  langs: Record<string, string>;
+  /** Track id → overridden language code (includes "unknown"). */
+  overrides: Record<string, string>;
+}
+
 export interface DupSong {
   id: string;
   /** The copy to keep. */
@@ -833,6 +841,8 @@ export const api = {
   setSkipped: (ids: string[], skip: boolean) => invoke<void>("set_skipped", { ids, skip }),
   setSkipInstrumentals: (enabled: boolean) => invoke<void>("set_skip_instrumentals", { enabled }),
   marks: () => invoke<Record<string, Mark>>("get_marks"),
+  songLanguages: () => invoke<SongLanguages>("get_song_languages"),
+  setSongLanguages: (ids: string[], lang: string | null) => invoke<SongLanguages>("set_song_languages", { ids, lang }),
   setRating: (ids: string[], rating: number) => invoke<void>("set_rating", { ids, rating }),
   setLoved: (ids: string[], loved: boolean) => invoke<void>("set_loved", { ids, loved }),
   setFixTagsOnline: (enabled: boolean) => invoke<void>("set_fix_tags_online", { enabled }),

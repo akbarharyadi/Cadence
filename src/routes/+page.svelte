@@ -5,24 +5,14 @@
   import { android as androidBridge, app } from "#lib/store.svelte.js";
   import { onShowing } from "#lib/showing.svelte.js";
   import ContextMenu from "#lib/components/ContextMenu.svelte";
-  import FolderBrowser from "#lib/components/FolderBrowser.svelte";
   import UpdateBanner from "#lib/components/UpdateBanner.svelte";
   import { updates } from "#lib/updates.svelte.js";
   import Icon from "#lib/components/Icon.svelte";
   import Guard from "#lib/components/Guard.svelte";
   import { errorMessage, forgetCrash, note, recentCrash, recordCrash, reportCrash, type Crash } from "#lib/diag.js";
   import NowPlaying from "#lib/components/NowPlaying.svelte";
-  import PlaylistPicker from "#lib/components/PlaylistPicker.svelte";
-  import PlaylistTransfer from "#lib/components/PlaylistTransfer.svelte";
-  import SmartEditor from "#lib/components/SmartEditor.svelte";
-  import TagEditor from "#lib/components/TagEditor.svelte";
-  import FixInfo from "#lib/components/FixInfo.svelte";
-  import PhonePairAsk from "#lib/components/settings/PhonePairAsk.svelte";
+  import AppDialogs from "#lib/components/shell/AppDialogs.svelte";
   import { phoneSync } from "#lib/phoneSync.svelte.js";
-  import FixAlbum from "#lib/components/FixAlbum.svelte";
-  import ArtistPicture from "#lib/components/ArtistPicture.svelte";
-  import SkippedSongs from "#lib/components/SkippedSongs.svelte";
-  import CoverPicker from "#lib/components/CoverPicker.svelte";
   import AccessBanner from "#lib/components/AccessBanner.svelte";
   import PlayerBar from "#lib/components/PlayerBar.svelte";
   import QueuePanel from "#lib/components/QueuePanel.svelte";
@@ -414,18 +404,8 @@
 {#if app.queueOpen && phone}<Guard label="Up Next" overlay onclose={() => (app.queueOpen = false)}><QueuePanel /></Guard>{/if}
 <ContextMenu />
 <AppKeys />
-{#if app.picker}<PlaylistPicker />{/if}
-{#if app.smartEditing}<SmartEditor />{/if}
-<PlaylistTransfer />
-{#if app.tagEditing}<TagEditor />{/if}
-<PhonePairAsk />
-{#if app.fixing}{#key app.fixing.id}<FixInfo />{/key}{/if}
-{#if app.fixingAlbum}{#key app.fixingAlbum.id}<FixAlbum />{/key}{/if}
-{#if app.artistEditing}{#key app.artistEditing}<ArtistPicture />{/key}{/if}
-{#if app.skippedOpen}<SkippedSongs />{/if}
+<AppDialogs />
 <AccessBanner />
-{#if app.coverEditing}{#key app.coverEditing}<CoverPicker />{/key}{/if}
-{#if app.folderBrowser}<FolderBrowser />{/if}
 <UpdateBanner />
 
 {#if dropping}

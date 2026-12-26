@@ -1,6 +1,7 @@
 // Smart playlist rules: which songs match, in what order.
 import type { HistoryStats, Mark, Track } from "./api";
 import { genreMatches } from "./genres";
+import { langLabel, langOf } from "./languages";
 
 export type Field =
   | "title"
@@ -8,6 +9,7 @@ export type Field =
   | "albumArtist"
   | "album"
   | "genre"
+  | "language"
   | "codec"
   | "year"
   | "rating"
@@ -40,7 +42,7 @@ export interface Smart {
   sort: Sort;
 }
 
-type Kind = "text" | "number" | "date" | "quality" | "flag";
+type Kind = "text" | "number" | "date" | "quality" | "flag" | "language";
 
 export const FIELDS: { value: Field; label: string; kind: Kind }[] = [
   { value: "title", label: "Title", kind: "text" },
@@ -48,6 +50,7 @@ export const FIELDS: { value: Field; label: string; kind: Kind }[] = [
   { value: "albumArtist", label: "Album artist", kind: "text" },
   { value: "album", label: "Album", kind: "text" },
   { value: "genre", label: "Genre", kind: "text" },
+  { value: "language", label: "Language", kind: "language" },
   { value: "codec", label: "Format (FLAC, MP3…)", kind: "text" },
   { value: "year", label: "Year", kind: "number" },
   { value: "rating", label: "Rating (stars, 0 = none)", kind: "number" },
@@ -88,6 +91,10 @@ export const OPS: Record<Kind, { value: Op; label: string }[]> = {
     { value: "is", label: "is" },
     { value: "isNot", label: "is not" },
   ],
+  language: [
+    { value: "is", label: "is" },
+    { value: "isNot", label: "is not" },
+  ],
 };
 
 export const QUALITIES = [
@@ -119,11 +126,16 @@ function quality(t: Track): string {
   return (t.sampleRate ?? 0) > 48000 ? "hires" : "lossless";
 }
 
-function test(t: Track, r: Rule, h: HistoryStats | null, marks: Marks, now: number): boolean {
+function test(t: Track, r: Rule, h: HistoryStats | null, marks: Marks, now: number, langs: Record<string, string> | null): boolean {
   const kind = kindOf(r.field);
   if (kind === "flag") {
     const yes = !!marks[t.id]?.loved;
     return r.value === "no" ? !yes : yes;
+  }
+  if (kind === "language") {
+    if (langs === null) return false;
+    const match = langOf(t.id, langs) === r.value;
+    return r.op === "isNot" ? !match : match;
   }
   if (kind === "text") {
     if (r.field === "genre") return genreMatches(t.genre ?? "", r.value, r.op as "contains" | "notContains" | "is");
@@ -191,11 +203,11 @@ function seededShuffle<T>(list: T[], seed: string): T[] {
   return a;
 }
 
-export function evaluate(smart: Smart, tracks: Track[], history: HistoryStats | null, marks: Marks, seed = ""): Track[] {
+export function evaluate(smart: Smart, tracks: Track[], history: HistoryStats | null, marks: Marks, seed = "", langs: Record<string, string> | null = null): Track[] {
   const now = Date.now() / 1000;
   const rules = smart.rules.filter((r) => r.value.trim() !== "");
   let out = rules.length
-    ? tracks.filter((t) => (smart.match === "all" ? rules.every((r) => test(t, r, history, marks, now)) : rules.some((r) => test(t, r, history, marks, now))))
+    ? tracks.filter((t) => (smart.match === "all" ? rules.every((r) => test(t, r, history, marks, now, langs)) : rules.some((r) => test(t, r, history, marks, now, langs))))
     : [...tracks];
   const plays = (t: Track) => history?.plays[t.id] ?? 0;
   const last = (t: Track) => history?.lastPlayed[t.id] ?? 0;
@@ -237,7 +249,14 @@ export function describe(smart: Smart): string {
     .map((r) => {
       const f = FIELDS.find((x) => x.value === r.field)!;
       const op = OPS[f.kind].find((o) => o.value === r.op)?.label ?? r.op;
-      const v = f.kind === "quality" ? QUALITIES.find((q) => q.value === r.value)?.label : f.kind === "flag" ? YES_NO.find((q) => q.value === r.value)?.label.toLowerCase() : r.value;
+      const v =
+        f.kind === "quality"
+          ? QUALITIES.find((q) => q.value === r.value)?.label
+          : f.kind === "flag"
+            ? YES_NO.find((q) => q.value === r.value)?.label.toLowerCase()
+            : f.kind === "language"
+              ? langLabel(r.value)
+              : r.value;
       return `${f.label.replace(/\s*\(.*\)/, "").toLowerCase()} ${op.replace(" (days)", "")} ${v}${f.kind === "date" ? " days" : ""}`;
     });
   if (!parts.length) return "All songs";

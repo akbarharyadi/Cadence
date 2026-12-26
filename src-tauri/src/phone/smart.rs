@@ -32,12 +32,13 @@ struct Rule {
     value: String,
 }
 
-/// Evaluates `val` against `tracks` using `history` and `marks`; `None` when `val` isn't a valid smart rule set.
+/// Evaluates `val` against `tracks` using `history`, `marks`, and `langs`; `None` when `val` isn't a valid smart rule set.
 pub fn evaluate<'a>(
     val: &Value,
     tracks: &'a [Track],
     history: &HistoryStats,
     marks: &HashMap<String, Mark>,
+    langs: &HashMap<String, String>,
     now: u64,
     seed: &str,
 ) -> Option<Vec<&'a Track>> {
@@ -46,9 +47,9 @@ pub fn evaluate<'a>(
     let mut out: Vec<&Track> = if rules.is_empty() {
         tracks.iter().collect()
     } else if smart.match_mode == "any" {
-        tracks.iter().filter(|t| rules.iter().any(|r| matches_rule(t, r, history, marks, now))).collect()
+        tracks.iter().filter(|t| rules.iter().any(|r| matches_rule(t, r, history, marks, langs, now))).collect()
     } else {
-        tracks.iter().filter(|t| rules.iter().all(|r| matches_rule(t, r, history, marks, now))).collect()
+        tracks.iter().filter(|t| rules.iter().all(|r| matches_rule(t, r, history, marks, langs, now))).collect()
     };
     sort_tracks(&mut out, &smart.sort, history, marks, now, seed);
     if smart.limit > 0 && out.len() > smart.limit {
@@ -64,11 +65,16 @@ fn quality_of(t: &Track) -> &'static str {
     if t.sample_rate.unwrap_or(0) > 48_000 { "hires" } else { "lossless" }
 }
 
-fn matches_rule(t: &Track, r: &Rule, h: &HistoryStats, marks: &HashMap<String, Mark>, now: u64) -> bool {
+fn matches_rule(t: &Track, r: &Rule, h: &HistoryStats, marks: &HashMap<String, Mark>, langs: &HashMap<String, String>, now: u64) -> bool {
     match r.field.as_str() {
         "loved" => {
             let yes = marks.get(&t.id).is_some_and(|m| m.loved);
             if r.value == "no" { !yes } else { yes }
+        }
+        "language" => {
+            let lang = langs.get(&t.id).map(String::as_str).unwrap_or("unknown");
+            let m = lang == r.value.trim();
+            if r.op == "isNot" { !m } else { m }
         }
         "genre" => match_genre(&t.genre, &r.value, &r.op),
         "title" | "artist" | "albumArtist" | "album" | "codec" => {
@@ -208,10 +214,26 @@ mod tests {
             "limit": 5,
             "sort": "mostPlayed"
         });
-        let matched = evaluate(&val, &tracks, &history, &marks, 1000, "p1").unwrap();
+        let matched = evaluate(&val, &tracks, &history, &marks, &HashMap::new(), 1000, "p1").unwrap();
         assert_eq!(matched.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["a"]);
 
-        let limited = evaluate(&json!({ "match": "any", "rules": [{ "field": "loved", "op": "is", "value": "yes" }], "limit": 1, "sort": "mostPlayed" }), &tracks, &history, &marks, 1000, "p1").unwrap();
+        let limited = evaluate(&json!({ "match": "any", "rules": [{ "field": "loved", "op": "is", "value": "yes" }], "limit": 1, "sort": "mostPlayed" }), &tracks, &history, &marks, &HashMap::new(), 1000, "p1").unwrap();
         assert_eq!(limited.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["c"]);
+    }
+
+    #[test]
+    fn evaluates_language_rules_for_is_is_not_and_unknown() {
+        let tracks = vec![
+            song("en1", "Pop", "FLAC", 44_100),
+            song("ja1", "Rock", "FLAC", 44_100),
+            song("u1", "Other", "FLAC", 44_100),
+        ];
+        let langs: HashMap<String, String> = [("en1".into(), "en".into()), ("ja1".into(), "ja".into())].into();
+        let (history, marks) = (HistoryStats::default(), HashMap::new());
+        let rule = |op: &str, value: &str| json!({ "match": "all", "rules": [{ "field": "language", "op": op, "value": value }], "limit": 0, "sort": "title" });
+        let ids = |op: &str, value: &str| evaluate(&rule(op, value), &tracks, &history, &marks, &langs, 1000, "p1").unwrap().into_iter().map(|t| t.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids("is", "ja"), ["ja1"]);
+        assert_eq!(ids("isNot", "en"), ["ja1", "u1"]);
+        assert_eq!(ids("is", "unknown"), ["u1"]);
     }
 }

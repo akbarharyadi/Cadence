@@ -224,6 +224,8 @@ pub struct AppState {
     pub history: Mutex<crate::history::History>,
     /// Favourites and star ratings.
     pub marks: Mutex<crate::marks::Marks>,
+    /// Manual song language overrides.
+    pub language_overrides: Mutex<crate::library::languages::LanguageOverrides>,
     /// The sleep timer's minutes countdown.
     pub sleep: crate::sleep::Sleep,
     /// Library health checks (quality, integrity) and their saved results.
@@ -370,6 +372,7 @@ impl AppState {
     /// `queued`, `listed`: the queue's and the playlists' songs as the library had them.
     pub fn follow_moved(&self, queued: &[Track], listed: &[Track]) -> Followed {
         let folders = self.settings.lock().folders.clone();
+        crate::library::languages::follow_moved(self, &folders);
         let mut out = Followed::default();
         let (queue_pairs, list_pairs) = {
             let lib = self.library.lock();

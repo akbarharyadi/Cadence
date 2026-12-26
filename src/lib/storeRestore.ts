@@ -1,4 +1,5 @@
 import { api, type AiSettings, type ArtistImage, type AttentionState, type DspSettings, type HistoryStats, type Mark, type Playlist, type Snapshot, type Status, type VoiceStatus } from "./api";
+import { songLanguages } from "./songLanguages.svelte.js";
 
 export interface RestoreHost {
   tracks: { length: number };
@@ -67,6 +68,7 @@ export async function runReloadAfterRestore(host: RestoreHost) {
   if (status && Array.isArray(status.queue)) host.applyStatus(status);
   void host.identityRun();
   host.searchKeysOutdated();
+  songLanguages.invalidate(true);
   api.voiceStatus().then((v) => v && (host.voice = v)).catch(() => {});
   host.loadDuplicates().catch(() => {});
   host.loadHealth().catch(() => {});
